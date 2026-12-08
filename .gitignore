@@ -1,0 +1,15 @@
+# Device credentials never belong in this repository.
+*.pem
+*.key
+*.crt
+*.csr
+secrets.yaml
+bundles/
+
+.DS_Store
+__pycache__/
+.venv/
+node_modules/
+
+# Local Claude Code settings
+.claude/settings.local.json
