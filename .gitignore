@@ -13,3 +13,6 @@ node_modules/
 
 # Local Claude Code settings
 .claude/settings.local.json
+
+# Build briefs and stage notes of the FLEX+ repository's agents
+handover/
