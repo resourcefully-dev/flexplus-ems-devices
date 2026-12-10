@@ -1,6 +1,6 @@
 # FLEX+ EMS devices
 
-Everything needed to connect a meter, a switch or, later, a battery to the FLEX+ energy
+Everything needed to connect a meter, a switch or a battery to the FLEX+ energy
 management system (EMS) over MQTT: the protocol specification, device scripts and
 configurations per brand, and tutorials.
 
@@ -12,7 +12,7 @@ This repository holds that profile and what you need to build a device that spea
 
 | Path | What it holds |
 |---|---|
-| [`spec/mqtt-profile.md`](spec/mqtt-profile.md) | The FLEX+ MQTT profile, version 1: meters and meters with one on/off switch. Topics, every message, the relay rules, the fallback a device runs on its own, a worked exchange and a conformance checklist. Every device must serve the live view, readings every 2 seconds while someone watches in FLEX+; error reports (`device_error`) are optional. Start here. |
+| [`spec/mqtt-profile.md`](spec/mqtt-profile.md) | The FLEX+ MQTT profile, version 1: meters, meters with one on/off switch, and storage devices such as batteries. Topics, every message, the relay rules, a battery's power setpoint and its ceilings, the fallback a device runs on its own, a worked exchange and a conformance checklist. Every device must serve the live view, readings every 2 seconds while someone watches in FLEX+; error reports (`device_error`) are optional. Start here. |
 
 Device scripts and configurations (Shelly, ESPHome and others) and tutorials will follow, each
 in a folder per brand.
