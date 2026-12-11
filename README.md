@@ -1,28 +1,57 @@
 # FLEX+ EMS devices
 
-Everything needed to connect a meter, a switch or a battery to the FLEX+ energy
-management system (EMS) over MQTT: the protocol specification, device scripts and
-configurations per brand, and tutorials.
+Everything needed to connect a meter, a switch or a battery to the FLEX+ energy management
+system (EMS): the FLEX+ MQTT profile, the device scripts per brand, and the manuals to install
+them.
 
-FLEX+ reads a hub's meters, adds up quarter-hours, raises alarms, and asks flexible loads to
-switch off for a while. A device joins by speaking the FLEX+ MQTT profile to FLEX+'s broker.
-This repository holds that profile and what you need to build a device that speaks it.
+FLEX+ reads a hub's meters, adds up quarter-hours, raises alarms, asks flexible loads to switch
+off for a while, and asks batteries to charge or discharge. A device takes part by speaking the
+FLEX+ MQTT profile to FLEX+'s broker. FLEX+ only ever receives profile messages, each marked
+`"v": 1`. A device that already has an API of its own gets a script here that sits between
+that API and the profile, so a new brand means a new script in this repository and no change
+in FLEX+.
+
+## Supported devices
+
+| Device | What FLEX+ gets | How | Manual |
+|---|---|---|---|
+| Shelly Pro 3EM, with or without its Switch add-on | A three-phase meter, and one on/off switch with the add-on | Two scripts that run on the meter itself | [devices/shelly/pro-3em](devices/shelly/pro-3em/README.md) |
+| Any device built to the profile | A meter, a meter with one switch, or a battery | The vendor's own firmware | [spec](spec/README.md) |
+
+More brands will follow, each in a folder of its own under `devices/`.
+
+## The steps, in order
+
+1. **Read what your device has to do.** For a supported device, open its manual in the table
+   above. For a device of your own, read [the profile](spec/README.md).
+2. **[Check your device locally](docs/check-your-device.md)** against a broker on your own
+   computer, before it goes anywhere near FLEX+. FLEX+ has no test environment for outside
+   devices, so this is where mistakes are cheap.
+3. **[Register it in FLEX+](docs/register-in-flexplus.md).** You create the hub and the asset,
+   add the device as a sensor, and download its certificate bundle.
+4. **[Connect it to FLEX+](docs/connect-to-flexplus.md)** with that bundle: the broker
+   endpoint, the TLS settings, the client id and the topics.
+5. **[Check it works](docs/check-it-works.md)** in the FLEX+ app: Last seen, the live view, and
+   what the common failures look like.
+
+For the Shelly Pro 3EM, [its manual](devices/shelly/pro-3em/README.md) walks through steps 3
+to 5 with the meter's own settings.
 
 ## What is here
 
 | Path | What it holds |
 |---|---|
-| [`spec/mqtt-profile.md`](spec/mqtt-profile.md) | The FLEX+ MQTT profile, version 1: meters, meters with one on/off switch, and storage devices such as batteries. Topics, every message, the relay rules, a battery's power setpoint and its ceilings, the fallback a device runs on its own, a worked exchange and a conformance checklist. Every device must serve the live view, readings every 2 seconds while someone watches in FLEX+; error reports (`device_error`) are optional. Start here. |
+| [`docs/`](docs/) | The four guides of the steps above. They hold for every device |
+| [`devices/`](devices/) | One folder per brand and model: the manual and the scripts that go on the device |
+| [`spec/`](spec/README.md) | The FLEX+ MQTT profile, version 1, in chapters: [common rules](spec/common-rules.md), [meters and switches](spec/meters-and-switches.md), [storage devices](spec/storage-devices.md) and a [conformance checklist](spec/conformance-checklist.md) |
+| [`tools/`](tools/) | Scripts for the maintainers of this repository |
 
-Device scripts and configurations (Shelly, ESPHome and others) and tutorials will follow, each
-in a folder per brand.
+## Credentials never live here
 
-## Getting a device's credentials
-
-Each device connects with its own X.509 certificate. You get it from FLEX+, never from this
-repository: no credentials, keys or certificates are ever committed here.
-[`spec/mqtt-profile.md`](spec/mqtt-profile.md), "Receiving and keeping the bundle", says how a
-vendor receives them and what to do with the private key.
+Each device connects with its own certificate and private key. You get them from FLEX+ when
+you register the device, never from this repository: no credentials, keys or certificates are
+ever committed here. [Register in FLEX+](docs/register-in-flexplus.md#keep-the-key-safe) says
+how to keep a key safe and what to do when one is lost.
 
 ## Versions
 
