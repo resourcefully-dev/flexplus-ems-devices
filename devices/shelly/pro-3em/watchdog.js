@@ -1,6 +1,6 @@
-// FLEX+ watchdog, apps/ems-api/README.md: starts the meter script again when it stopped and
-// says so as a device_error (FLEX+ MQTT profile v1). No hoisting; nested anonymous callbacks
-// crash the device. It never touches the relay.
+// FLEX+ watchdog: starts the meter script again when it stopped and says so as a device_error
+// (FLEX+ MQTT profile v1, spec/ in flexplus-ems-devices; the manual beside this file there covers
+// the Shelly). No hoisting; nested anonymous callbacks crash the device. It never touches the relay.
 
 let METER = "flexplus-meter";
 let prefix = null;

@@ -124,10 +124,13 @@ The full list is in the profile, under
 
 ### Last state reads "No reporting interval set"
 
-The device holds no reporting interval, so it reports nothing. FLEX+ sent the interval when you
-registered the device, and the device was not connected yet to receive it.
-[Register in FLEX+](register-in-flexplus.md#register-on-the-day-you-install) says how to send
-it again.
+The device started without a reporting interval, so it reports nothing yet. FLEX+ answers this
+state by sending the interval you registered, and **Last state** then changes to "Reporting
+interval stored". Give it a few minutes.
+
+When it stays, the device is not taking the command: check that it subscribed to
+`<thing>/ems/cmd`. You can also
+[send the interval again](register-in-flexplus.md#send-the-interval-again) by hand.
 
 ### Last state reads "No constraints on device"
 

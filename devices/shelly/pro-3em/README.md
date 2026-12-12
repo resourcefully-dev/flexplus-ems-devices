@@ -19,8 +19,7 @@ Two scripts in this folder do the work, and they run on the meter itself:
 - Firmware 1.4.2 or later on the meter. The scripts are run on firmware 2.0.1.
 - A network for the meter, Ethernet or Wi-Fi, that lets it connect out on port 8883 and reach a
   time server.
-- A computer on the same network, with a browser. Two steps are easier with `openssl` and
-  `curl`, which macOS and Linux have and Windows 10 and later mostly do.
+- A computer on the same network, with a browser, and `openssl` to make the meter's key.
 - An owner of the FLEX+ workspace, to register the meter.
 
 The steps, in the order to do them:
@@ -31,7 +30,7 @@ The steps, in the order to do them:
 4. [Enable the Switch add-on](#4-enable-the-switch-add-on)
 5. [Register the meter in FLEX+](#5-register-the-meter-in-flex)
 6. [Install the certificate](#6-install-the-certificate)
-7. [Store the reporting interval](#7-store-the-reporting-interval)
+7. [The reporting interval](#7-the-reporting-interval)
 8. [Set MQTT](#8-set-mqtt)
 9. [Install the scripts](#9-install-the-scripts)
 10. [Restart and check](#10-restart-and-check)
@@ -123,7 +122,7 @@ Follow [Register in FLEX+](../../../docs/register-in-flexplus.md) with these val
 |---|---|
 | **Sensor kind** | **FLEX+ MQTT device**. The kind **Shelly EM** issues no certificate; it is for meters the FLEX+ team prepared itself |
 | **Device id** | The meter's device id from step 2, exactly as written |
-| **Reporting interval** | Five minutes, unless you need another. Remember it for step 7 |
+| **Reporting interval** | Five minutes, unless you need another |
 | **Device key** | **Certificate signing request**, made on your computer as below. Or **Generate a key** |
 
 The meter cannot make a certificate signing request itself, so make the key and the request on
@@ -150,22 +149,19 @@ In the meter's settings, open the TLS configuration and upload three files:
 Once the meter holds the key, delete the other copies of `private-key.pem`, or keep one in a
 password manager. See [Keep the key safe](../../../docs/register-in-flexplus.md#keep-the-key-safe).
 
-## 7. Store the reporting interval
+## 7. The reporting interval
 
-The script reads its reporting interval from the meter's own key-value store, under the key
-`flexplus_config`. Without it the script reports nothing. Store the interval you registered in
-step 5, in seconds. The value has to be stored as text, which this command does:
+There is nothing to set on the meter. The script keeps its reporting interval in the meter's
+own key-value store, under the key `flexplus_config`, and FLEX+ fills it:
 
-```sh
-curl --digest -u admin:<meter password> -X POST http://<meter address>/rpc -d '{"id":1,"method":"KVS.Set","params":{"key":"flexplus_config","value":"{\"report_interval_seconds\":300}"}}'
-```
+1. A meter that starts without an interval says so. Its **Last state** in FLEX+ reads "No
+   reporting interval set".
+2. FLEX+ answers with the interval you registered in step 5.
+3. The script stores it, starts reporting, and keeps it across restarts. **Last state** reads
+   "Reporting interval stored".
 
-The interval is one of 60, 75, 90, 100, 150, 180, 225, 300, 450 or 900 seconds, and it has to
-be the one FLEX+ holds for the meter.
-
-Without a command line, skip this step and let FLEX+ send the interval once the meter is
-connected: [Register in FLEX+](../../../docs/register-in-flexplus.md#register-on-the-day-you-install)
-says how. The script stores what FLEX+ sends, and keeps it across restarts.
+This happens by itself once the meter is connected, in step 10. When you later change the
+interval in the meter's settings in FLEX+, FLEX+ sends the new one the same way.
 
 ## 8. Set MQTT
 
@@ -229,9 +225,9 @@ Restart the meter from its settings. Then:
 
 1. **On the meter.** `http://<meter address>/rpc/MQTT.GetStatus` says `"connected": true`
    within a minute or two, and both scripts show as running under **Scripts**.
-2. **In FLEX+.** On the asset, under **Sensors**, the meter's **Last seen** shows a time and
-   its **Last state** reads "No constraints on device". That is the normal state of a meter
-   that is not linked as an actuator.
+2. **In FLEX+.** On the asset, under **Sensors**, the meter's **Last seen** shows a time. Its
+   **Last state** reads "No reporting interval set" at first, and "Reporting interval stored"
+   once FLEX+ has sent the interval (step 7), usually within a minute.
 3. **The first report** arrives at the next multiple of the reporting interval on the meter's
    clock: :00, :05, :10 and so on for five minutes. It has energy counters and no power yet;
    power comes from the second report on.
@@ -304,7 +300,7 @@ power, as after any start.
 | A script stops right after it starts, and its log says "no MQTT topic prefix" | MQTT is not configured, or the prefix is empty. Do step 8, then start the script |
 | `MQTT.GetStatus` stays `"connected": false` | The connection is refused. Check the server, the client id, the three files of step 6 and port 8883 on the network; see [the certificate is refused](../../../docs/check-it-works.md#the-certificate-is-refused) |
 | The meter connects and drops again every few seconds | MQTT control is on (step 8), the prefix is not the device id, or a second device uses the same certificate |
-| Last state in FLEX+: "No reporting interval set" | The meter holds no interval. Do step 7 |
+| Last state in FLEX+ stays "No reporting interval set" | FLEX+ sends the interval by itself when the meter says this, so give it a few minutes. If it stays, open the meter's settings in FLEX+ and choose **Send interval again** |
 | Last state: "No constraints on device" | Normal until the meter is linked as an actuator (step 11) |
 | FLEX+ shows the constraints as refused, naming the switch id | The meter has no switch with that id. With the add-on it is 100; check step 4 |
 | Last state: "Restarted by the watchdog" | The meter script had stopped and the watchdog started it again, which switches the relay off. Once is no concern. When it keeps happening, update the firmware and the scripts |
