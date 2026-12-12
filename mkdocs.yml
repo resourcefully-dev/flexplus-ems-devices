@@ -13,6 +13,8 @@ theme:
   name: material
   logo: docs/assets/resourcefully-logo-white.svg
   favicon: docs/assets/resourcefully-mark.png
+  # Satoshi comes from Fontshare in extra_css below; this stops the theme loading Roboto from Google.
+  font: false
   features:
     - navigation.sections
     - navigation.top
@@ -53,6 +55,7 @@ nav:
       - Conformance checklist: spec/conformance-checklist.md
 
 extra_css:
+  - "https://api.fontshare.com/v2/css?f[]=satoshi@300,400,401,500,700,701&display=swap"
   - docs/assets/site.css
 
 markdown_extensions:

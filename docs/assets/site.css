@@ -1,3 +1,9 @@
+/* Satoshi, Resourcefully's typeface, loaded from Fontshare by mkdocs.yml. The font files are not
+   in this repository: Fontshare's licence allows using the font, not handing out its files. */
+:root {
+	--md-text-font: "Satoshi";
+}
+
 /* Resourcefully's indigo for the header, in the light and the dark scheme alike, so the white
    logo always has its own background. */
 :root,
@@ -5,7 +11,19 @@
 	--md-primary-fg-color: #2e1a46;
 	--md-primary-fg-color--light: #4a2f6b;
 	--md-primary-fg-color--dark: #1f1130;
-	--md-accent-fg-color: #00a650;
+}
+
+/* Links take the header colour by default, and indigo cannot be read on the dark scheme or told
+   from body text on the light one. So links are the logo's blue: as it is on dark, darkened on
+   white to keep enough contrast. Hover is the logo's green, or its yellow on dark. */
+[data-md-color-scheme="default"] {
+	--md-typeset-a-color: #1a6fa0;
+	--md-accent-fg-color: #00834a;
+}
+
+[data-md-color-scheme="slate"] {
+	--md-typeset-a-color: #31ade4;
+	--md-accent-fg-color: #ffd100;
 }
 
 /* The logo is a wordmark, wider than it is high: give it room to be read. */
