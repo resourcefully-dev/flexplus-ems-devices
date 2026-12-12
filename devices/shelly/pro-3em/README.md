@@ -64,12 +64,14 @@ Seat the add-on on the meter before you power it.
 1. Power the meter and connect it to your network with an Ethernet cable. Find its address in
    your router's list of devices and open `http://<meter address>` in a browser.
 
-   Without a cable, join your computer to the meter's own Wi-Fi hotspot, named
-   `ShellyPro3EM-` and a code, which has no password, and open `http://192.168.33.1`.
+    Without a cable, join your computer to the meter's own Wi-Fi hotspot, named
+    `ShellyPro3EM-` and a code, which has no password, and open `http://192.168.33.1`.
+
 2. Note the **device id**, for example `shellypro3em-0070074ea1dc`. It is on the meter's
    sticker and in the web interface under the device information;
    `http://<meter address>/rpc/Shelly.GetDeviceInfo` shows it as `id`. FLEX+ will know the
    meter by this id.
+
 3. In the settings, under **Firmware**, install the stable update when one is offered and wait
    for the meter to restart. It needs 1.4.2 or later.
 

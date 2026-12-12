@@ -355,17 +355,17 @@ A device handles every message on `<thing>/ems/cmd` in this order.
 2. When it has an `id` that is not a string of at most 64 characters: answer `bad_command`,
    without an `id`.
 3. Otherwise, by `type`, on a meter:
-   - `heartbeat`, `config`, `rules` and `watch` are handled as below, with or without valid
-     rules.
-   - `reduce` and `release` are answered `no_rules` while the device holds no valid rules, and
-     handled as below once it does.
-   - Any other `type`, or none: answer `bad_command`. So a meter answers `setpoint` and `stop`
-     with `bad_command`; FLEX+ sends them to storage devices only.
+    - `heartbeat`, `config`, `rules` and `watch` are handled as below, with or without valid
+      rules.
+    - `reduce` and `release` are answered `no_rules` while the device holds no valid rules, and
+      handled as below once it does.
+    - Any other `type`, or none: answer `bad_command`. So a meter answers `setpoint` and `stop`
+      with `bad_command`; FLEX+ sends them to storage devices only.
 4. Otherwise, by `type`, on a storage device:
-   - `heartbeat`, `config` and `watch` are handled as below.
-   - `setpoint` and `stop` are handled as [`setpoint`](storage-devices.md#setpoint) and [`stop`](storage-devices.md#stop) say.
-   - `rules`, `reduce` and `release` are answered `no_switch`.
-   - Any other `type`, or none: answer `bad_command`.
+    - `heartbeat`, `config` and `watch` are handled as below.
+    - `setpoint` and `stop` are handled as [`setpoint`](storage-devices.md#setpoint) and [`stop`](storage-devices.md#stop) say.
+    - `rules`, `reduce` and `release` are answered `no_switch`.
+    - Any other `type`, or none: answer `bad_command`.
 
 From step 3 on, every answer to a command that carried an `id` echoes that `id`; an answer to a
 command without one has no `id`.

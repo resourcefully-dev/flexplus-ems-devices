@@ -1,0 +1,64 @@
+# The documentation site, built from this repository's own Markdown files.
+# tools/build-site.sh copies them into .site-src/ and runs MkDocs on that copy.
+site_name: FLEX+ EMS devices
+site_description: Connect a meter, a switch or a battery to the FLEX+ energy management system.
+repo_url: https://github.com/resourcefully-dev/flexplus-ems-devices
+repo_name: flexplus-ems-devices
+edit_uri: ""
+docs_dir: .site-src
+site_dir: .site
+copyright: Copyright 2026 Resourcefully. Licensed under the Apache License, Version 2.0.
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - content.code.copy
+    - search.highlight
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+
+nav:
+  - Home: README.md
+  - Guides:
+      - Check your device locally: docs/check-your-device.md
+      - Register in FLEX+: docs/register-in-flexplus.md
+      - Connect to FLEX+: docs/connect-to-flexplus.md
+      - Check it works: docs/check-it-works.md
+  - Devices:
+      - Shelly Pro 3EM: devices/shelly/pro-3em/README.md
+  - MQTT profile:
+      - Overview: spec/README.md
+      - Common rules: spec/common-rules.md
+      - Meters and switches: spec/meters-and-switches.md
+      - Storage devices: spec/storage-devices.md
+      - Conformance checklist: spec/conformance-checklist.md
+
+markdown_extensions:
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - pymdownx.tasklist
+
+validation:
+  nav:
+    omitted_files: warn
+    not_found: warn
+  links:
+    not_found: warn
+    anchors: warn
+    unrecognized_links: warn
