@@ -11,6 +11,8 @@ copyright: Copyright 2026 Resourcefully. Licensed under the Apache License, Vers
 
 theme:
   name: material
+  logo: docs/assets/resourcefully-logo-white.svg
+  favicon: docs/assets/resourcefully-mark.png
   features:
     - navigation.sections
     - navigation.top
@@ -21,11 +23,15 @@ theme:
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
+      primary: custom
+      accent: custom
       toggle:
         icon: material/weather-night
         name: Switch to dark mode
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
+      primary: custom
+      accent: custom
       toggle:
         icon: material/weather-sunny
         name: Switch to light mode
@@ -45,6 +51,9 @@ nav:
       - Meters and switches: spec/meters-and-switches.md
       - Storage devices: spec/storage-devices.md
       - Conformance checklist: spec/conformance-checklist.md
+
+extra_css:
+  - docs/assets/site.css
 
 markdown_extensions:
   - tables
