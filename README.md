@@ -41,10 +41,23 @@ to 5 with the meter's own settings.
 
 | Path | What it holds |
 |---|---|
-| [`docs/`](docs/) | The four guides of the steps above. They hold for every device |
-| [`devices/`](devices/) | One folder per brand and model: the manual and the scripts that go on the device |
+| `docs/` | The four guides of the steps above: [check your device](docs/check-your-device.md), [register in FLEX+](docs/register-in-flexplus.md), [connect to FLEX+](docs/connect-to-flexplus.md) and [check it works](docs/check-it-works.md). They hold for every device |
+| `devices/` | One folder per brand and model, with the manual and the scripts that go on the device: [Shelly Pro 3EM](devices/shelly/pro-3em/README.md) |
 | [`spec/`](spec/README.md) | The FLEX+ MQTT profile, version 1, in chapters: [common rules](spec/common-rules.md), [meters and switches](spec/meters-and-switches.md), [storage devices](spec/storage-devices.md) and a [conformance checklist](spec/conformance-checklist.md) |
-| [`tools/`](tools/) | Scripts for the maintainers of this repository |
+| `tools/` | Scripts for the maintainers of this repository: [`check-shelly-scripts.sh`](tools/check-shelly-scripts.sh) keeps the Shelly scripts equal to their source, [`build-site.sh`](tools/build-site.sh) builds the documentation site |
+
+## The documentation site
+
+These pages are also published as a site with a sidebar and search, built from the same files.
+To build it on your own computer:
+
+```sh
+pip install -r tools/site-requirements.txt
+tools/build-site.sh serve
+```
+
+`tools/build-site.sh` without `serve` builds it once into `.site/` and fails on a broken link.
+Every pull request runs that build.
 
 ## Credentials never live here
 

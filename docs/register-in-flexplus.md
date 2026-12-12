@@ -46,7 +46,7 @@ An asset has one sensor at a time. On the asset, under **Sensors**, choose **Add
 | Field | What to enter |
 |---|---|
 | **Sensor kind** | **FLEX+ MQTT device** for a meter, with or without a switch. **FLEX+ MQTT battery** for a battery or another storage device |
-| **Device id** | The device's own id, typically what its sticker prints. It becomes the device's MQTT client id and the first part of every topic it uses, so it has to match what the device is set to. 1 to 128 characters from `A-Z a-z 0-9 : _ -`. It may not start with `ems-api-` or `flexplus-prod-ems-operator-`, which FLEX+ uses itself |
+| **Device id** | The device's own id, typically what its sticker prints. It becomes the device's MQTT client id and the first part of every topic it uses, so it has to match what the device is set to. 1 to 128 characters from `A-Z a-z 0-9 : _ -`. FLEX+ refuses a few prefixes it uses itself, and says so when you save |
 | **Display name** | The name people see in FLEX+ |
 | **Reporting interval** | How often the device reports. Five minutes unless you need another. Intervals shorter than five minutes are reserved for FLEX+'s platform administrators |
 | **Alarm when silent for (min)** | An alarm fires when the device sends nothing for this long. It has to be longer than the reporting interval, and starts at three reports |
