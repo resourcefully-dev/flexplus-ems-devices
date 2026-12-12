@@ -332,7 +332,7 @@ them.
 
 | Command | Exactly as FLEX+ sends it | Who gets it |
 |---|---|---|
-| `config` | `{"type":"config","id":"<id>","report_interval_seconds":<s>}` | Every device: when FLEX+ registers it, when its interval changes in the app, and again under a new id when one goes unanswered |
+| `config` | `{"type":"config","id":"<id>","report_interval_seconds":<s>}` | Every device: when FLEX+ registers it, when its interval changes in the app, when a person sends it again in the app, when the device says `no_config`, and again under a new id when one goes unanswered |
 | `rules` | `{"type":"rules","id":"<id>","max_reduce_minutes":<n>,"min_gap_minutes":<n>,"daily_cap_minutes":<n>,"heartbeat_timeout_minutes":<n>,"switch_id":<n>}` | A device linked in the app as an actuator: when it is linked, when its rules are saved, and again under a new id when one goes unanswered |
 | `heartbeat` | `{"type":"heartbeat","ts":<unix s>}` | A linked device, right before every `reduce`, and every 60 seconds while its last state says `reduced: true` or a `reduce` or `release` to it is unanswered. A storage device, right before every `setpoint`, and every 60 seconds while a setpoint it accepted is open in FLEX+ or a `setpoint` or `stop` to it is unanswered |
 | `reduce` | `{"type":"reduce","id":"<id>","until":<unix s>}` | A linked device, when a person asks for a reduction |
@@ -513,6 +513,10 @@ FLEX+ waits 60 seconds for an answer. A command left unanswered longer is record
 unacknowledged. An unanswered `config` or `rules` goes out again under a new id, three attempts
 in all, at least 60 seconds apart; a `reduce`, `release`, `setpoint` or `stop` is never sent
 again. A device answers at once.
+
+A device that starts without a valid interval says `no_config`. FLEX+ answers that with a new
+`config` carrying the interval it holds for the device, which gets the same three attempts. It
+sends at most one such answer in 15 minutes.
 
 When the device reconnects to the broker, it publishes its last state again, retained, as it
 was. A state it could not publish while disconnected is published then, so FLEX+ learns of a

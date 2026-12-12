@@ -1,5 +1,5 @@
-// FLEX+ meter on the FLEX+ MQTT profile v1 (spec/mqtt-profile.md in flexplus-ems-devices),
-// apps/ems-api/README.md. No hoisting; nested anonymous callbacks crash the device. On is reduced.
+// FLEX+ meter on the FLEX+ MQTT profile v1 (spec/ in flexplus-ems-devices; the manual beside this
+// file there covers the Shelly). No hoisting; nested anonymous callbacks crash the device. On is reduced.
 
 let RULES_KEY = "flexplus_rules";
 let CONFIG_KEY = "flexplus_config";

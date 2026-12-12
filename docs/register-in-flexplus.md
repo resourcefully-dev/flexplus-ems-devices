@@ -53,10 +53,10 @@ An asset has one sensor at a time. On the asset, under **Sensors**, choose **Add
 | **Maximum setpoint (kW)** | Battery only. The largest charge or discharge FLEX+ may ask of the battery, either way. The battery still checks every setpoint against its own maximum |
 | **Device key** | How the device gets its private key; see below |
 
-The kind **Shelly EM** in the same list is for meters that the FLEX+ team prepared itself. It
-issues no certificate, so it is not the kind for a device you set up yourself, a Shelly
-included: use **FLEX+ MQTT device**. FLEX+ does not read back a meter's own history to fill
-gaps for that kind.
+The kind **Shelly EM** in the same list is for a Shelly meter that the FLEX+ team prepared and
+sent to you. It issues no certificate. For a meter you set up yourself, a Shelly you installed
+the FLEX+ scripts on included, use **FLEX+ MQTT device**. FLEX+ does not read back a meter's
+own history to fill gaps for that kind.
 
 ### Choose how the device gets its key
 
@@ -124,12 +124,20 @@ passed through once.
   installed alarms all that time.
 - A device registered late loses what it sent before: FLEX+ drops those messages.
 - When you register a device, FLEX+ sends it its reporting interval as a `config` command, and
-  tries three times, a minute apart. A device that is not connected within those few minutes
-  misses it. A device that holds no interval says so, and its **Last state** in FLEX+ reads
-  "No reporting interval set". To send the interval again, open the device's settings on the
-  asset, save another reporting interval, then save the one you want: each change is sent to
-  the device. A device that stores its interval some other way, as the
-  [Shelly Pro 3EM](../devices/shelly/pro-3em/README.md) does, does not depend on this.
+  tries three times, a minute apart. A device that connects later does not miss out: a device
+  that starts without an interval says so, its **Last state** in FLEX+ reads "No reporting
+  interval set", and FLEX+ answers with the interval you registered.
+
+## Send the interval again
+
+FLEX+ sends the interval by itself when you register the device, when you change it in the
+device's settings, and when the device says it holds none. For anything else, such as a device
+that holds another interval than the one FLEX+ shows, open the device's settings on the asset
+and choose **Send interval again**. FLEX+ refuses while an earlier send has no answer yet;
+wait a few minutes and try again.
+
+While FLEX+ waits for the device to confirm an interval, the settings show "Awaiting
+confirmation".
 
 ## Link a switch as an actuator
 
