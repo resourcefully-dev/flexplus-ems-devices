@@ -67,7 +67,7 @@ Seat the add-on on the meter before you power it.
     Without a cable, join your computer to the meter's own Wi-Fi hotspot, named
     `ShellyPro3EM-` and a code, which has no password, and open `http://192.168.33.1`.
 
-2. Note the **device id**, for example `shellypro3em-0070074ea1dc`. It is on the meter's
+2. Note the **device id**, for example `shellypro3em-a1b2c3d4e5f6`. It is on the meter's
    sticker and in the web interface under the device information;
    `http://<meter address>/rpc/Shelly.GetDeviceInfo` shows it as `id`. FLEX+ will know the
    meter by this id.

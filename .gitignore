@@ -11,10 +11,10 @@ __pycache__/
 .venv/
 node_modules/
 
-# Local Claude Code settings
+# Local tool settings
 .claude/settings.local.json
 
-# Build briefs and stage notes of the FLEX+ repository's agents
+# Local working notes
 handover/
 
 # The documentation site, built by tools/build-site.sh
