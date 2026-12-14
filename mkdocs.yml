@@ -47,6 +47,7 @@ nav:
       - Check it works: docs/check-it-works.md
   - Devices:
       - Shelly Pro 3EM: devices/shelly/pro-3em/README.md
+      - ESP32 CT clamp (ESPHome): devices/esphome/ct-clamp/README.md
   - MQTT profile:
       - Overview: spec/README.md
       - Common rules: spec/common-rules.md

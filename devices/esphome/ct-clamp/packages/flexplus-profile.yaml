@@ -1,0 +1,49 @@
+# The FLEX+ MQTT profile, version 1, as a meter without a switch. The logic is in
+# flexplus_profile.h; this package wires it to the clock, the MQTT client and the schedule.
+# It expects the substitution thing_name, and one of the connect-*.yaml packages for the broker.
+
+esphome:
+  includes:
+    - flexplus_profile.h
+  on_boot:
+    then:
+      - lambda: 'flexplus::meter.begin("${thing_name}", id(sntp_time));'
+  on_shutdown:
+    then:
+      - lambda: "flexplus::meter.save();"
+
+# The profile reads every time from a clock set over NTP, in UTC. Until it is set, the board
+# sends no reports and serves no live view.
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: UTC
+
+mqtt:
+  # The client id has to be the thing name exactly.
+  client_id: ${thing_name}
+  # No topic prefix: ESPHome then publishes nothing of its own (no status, no birth or last will,
+  # no logs, no sensor states). FLEX+'s broker disconnects a device that publishes outside its
+  # own topics.
+  topic_prefix: null
+  discovery: false
+  discover_ip: false
+  keepalive: 60s
+  # Keep running without the broker; the board reconnects on its own.
+  reboot_timeout: 0s
+  on_connect:
+    then:
+      - lambda: "flexplus::meter.on_connect();"
+  on_message:
+    - topic: ${thing_name}/ems/cmd
+      qos: 1
+      then:
+        - lambda: "flexplus::meter.on_command(x);"
+
+interval:
+  - interval: 1s
+    then:
+      - lambda: "flexplus::meter.tick();"
+  - interval: 2s
+    then:
+      - lambda: "flexplus::meter.live_tick();"

@@ -5,6 +5,8 @@
 *.csr
 secrets.yaml
 bundles/
+# ESPHome's build folder, which holds the device key compiled into the firmware
+.esphome/
 
 .DS_Store
 __pycache__/

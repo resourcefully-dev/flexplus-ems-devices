@@ -1,0 +1,6 @@
+# The broker on your own computer, for testing: plain MQTT on port 1883, no TLS, no certificate.
+# See "Test it against a broker on your computer" in README.md.
+
+mqtt:
+  broker: !secret local_broker
+  port: 1883

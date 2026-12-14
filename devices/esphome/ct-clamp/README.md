@@ -1,0 +1,386 @@
+# ESP32 CT clamp sensor (ESPHome) on FLEX+
+
+How to take an ESP32 board with one to three CT clamps from your desk to a meter that reports
+to FLEX+. The board runs [ESPHome](https://esphome.io/), and this folder holds its
+configuration: ESPHome reads the clamps, and a small C++ file speaks the
+[FLEX+ MQTT profile](../../../spec/README.md), version 1, to FLEX+'s broker with the board's own
+certificate.
+
+To FLEX+ the board is a **meter without a switch**: it reports energy and power, serves the live
+view, and refuses commands to a switch it does not have. Nothing in FLEX+ changes for it.
+
+You test it in two stages, so a mistake shows up where it is cheap:
+
+1. **Against a broker on your own computer**, without TLS or a certificate. You see every
+   message the board sends and play FLEX+'s part by hand.
+2. **Against FLEX+**, with the certificate FLEX+ issues, once the board behaves.
+
+## What is in this folder
+
+| File | What it does |
+|---|---|
+| [`flexplus-ct.yaml`](flexplus-ct.yaml) | The board: Wi-Fi, which broker, which clamps. The only YAML you edit; the lines to change are marked `EDIT` |
+| [`flexplus_profile.h`](flexplus_profile.h) | The profile: reports on a fixed clock, the live view, the answers to every command, the counters kept across a restart |
+| [`packages/flexplus-profile.yaml`](packages/flexplus-profile.yaml) | Wires the profile to the clock, the MQTT client and a once-a-second schedule |
+| [`packages/ct-clamp.yaml`](packages/ct-clamp.yaml) | One clamp: the ADC pin, the current, its calibration |
+| [`packages/connect-local.yaml`](packages/connect-local.yaml) | The broker on your computer: plain MQTT, port 1883 |
+| [`packages/connect-flexplus.yaml`](packages/connect-flexplus.yaml) | FLEX+'s broker: MQTT over TLS, port 8883, with the board's certificate |
+| [`secrets.example.yaml`](secrets.example.yaml) | The layout of `secrets.yaml`, which holds the passwords and, later, the key |
+| [`bundle-to-secrets.py`](bundle-to-secrets.py) | Writes the bundle FLEX+ issues into `secrets.yaml` |
+| [`test/`](test/run.sh) | Runs `flexplus_profile.h` on your computer and checks every message it sends against the profile, without a board. `test/run.sh`, after one build of the board |
+
+## What you need
+
+- An ESP32 development board (the configuration is for `esp32dev`, the common ESP32-WROOM
+  boards) and a USB cable.
+- One to three CT clamps with a voltage output circuit: an SCT-013 with its burden resistor and
+  a mid-point bias, or a ready-made clamp board, each on one of the ESP32's ADC1 pins.
+- A computer with Python 3, [ESPHome](https://esphome.io/guides/installing_esphome/) 2026.3 or
+  later (`pip install esphome`), the [Mosquitto](https://mosquitto.org/) broker and clients, and
+  `openssl`. On a Mac: `brew install esphome mosquitto`. Some boards also need the USB-to-serial
+  driver for their chip (CP210x or CH340).
+- A Wi-Fi network for the board that lets it connect out on port 8883 and reach a time server.
+- An owner of the FLEX+ workspace, to register the board.
+
+The steps, in the order to do them:
+
+1. [Wire the clamps](#1-wire-the-clamps)
+2. [Prepare the folder](#2-prepare-the-folder)
+3. [Test it against a broker on your computer](#3-test-it-against-a-broker-on-your-computer)
+4. [Register the board in FLEX+](#4-register-the-board-in-flex)
+5. [Try the bundle from your computer](#5-try-the-bundle-from-your-computer)
+6. [Connect the board to FLEX+](#6-connect-the-board-to-flex)
+7. [Check it in FLEX+](#7-check-it-in-flex)
+
+## 1. Wire the clamps
+
+Have a qualified electrician fit clamps inside a distribution board. A clamp goes around **one**
+conductor, the phase or the neutral, never the whole cable: around both the currents cancel and
+it reads nothing.
+
+Each clamp's circuit goes to one ADC1 pin: GPIO32, 33, 34, 35, 36 or 39. Do not use ADC2 pins
+(GPIO0, 2, 4, 12 to 15, 25 to 27): they stop working once Wi-Fi is on. The configuration uses
+GPIO39 for the first clamp, then GPIO34 and GPIO35.
+
+**How many clamps.** The profile has a total and three phases, so a board carries at most three
+clamps, and FLEX+ shows them as L1, L2 and L3:
+
+| What you measure | Clamps | FLEX+ shows |
+|---|---|---|
+| A single-phase connection or one circuit | One, `phase: "1"` | The total, and L1 equal to it |
+| A three-phase connection | One per phase, `phase: "1"`, `"2"` and `"3"` | Each phase, and their sum as the total |
+| Two or three separate circuits | One per circuit | Each circuit as L1 to L3, and their sum as the total |
+
+Circuits that should show as separate meters in FLEX+ need a board each, each with its own
+device id and certificate: one board is one MQTT connection, which is one device in FLEX+.
+
+## 2. Prepare the folder
+
+1. Copy this folder somewhere of your own, outside this repository, for example
+   `~/esphome/flexplus-ct/`. The key will end up next to it, and it does not belong in a
+   repository.
+
+2. Pick the board's **device id**: the name FLEX+ will know it by, the MQTT client id and the
+   first part of every topic. 1 to 128 characters from `A-Z a-z 0-9 : _ -`, for example
+   `esp32-ct-a1b2c3` with the last six characters of the board's MAC address, which ESPHome
+   prints when it starts. Set it in `flexplus-ct.yaml`:
+
+    ```yaml
+    substitutions:
+      thing_name: esp32-ct-a1b2c3
+    ```
+
+    Use the same id from the first test on: the topics on your computer are then the topics
+    FLEX+ will see.
+
+3. Set `mains_voltage` (230 in most of Europe), and list your clamps under `packages`: one
+   `clamp_` entry per clamp, with its `phase` and its `adc_pin`. Uncomment the entries for a
+   second and a third clamp.
+
+4. Copy `secrets.example.yaml` to `secrets.yaml` and fill it in: your Wi-Fi, a hotspot password,
+   an API key from `openssl rand -base64 32`, an update password, and under `local_broker` the
+   address of the computer you test from (`ipconfig getifaddr en0` on a Mac).
+
+5. Check the configuration:
+
+    ```sh
+    esphome config flexplus-ct.yaml
+    ```
+
+    It ends with `Configuration is valid!`.
+
+## 3. Test it against a broker on your computer
+
+This is [Check your device](../../../docs/check-your-device.md) for this board, with the answers
+it gives.
+
+**Start a broker.** Save this as `local-broker.conf`:
+
+```
+listener 1883
+allow_anonymous true
+```
+
+and run it in a terminal of its own:
+
+```sh
+mosquitto -c local-broker.conf -v
+```
+
+**Watch the board's topics** in a second terminal, with your device id for `<thing>`:
+
+```sh
+mosquitto_sub -h localhost -t '<thing>/#' -v
+```
+
+**Flash the board.** `flexplus-ct.yaml` uses `connect-local.yaml` to begin with. Plug the board
+in over USB and run:
+
+```sh
+esphome run flexplus-ct.yaml
+```
+
+The first build takes several minutes. Choose the USB port when asked. Once flashed, the same
+command keeps showing the board's log. Every message the profile sends or receives is in it,
+on a line tagged `flexplus`: `->` and the topic for what it sends, `<- cmd` for a command it
+receives.
+
+```
+-> esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"no_rules","ts":null}
+```
+
+A line with `-x` in place of `->` is a message the board could not send because it was not
+connected.
+
+**What you should see,** in the `mosquitto_sub` terminal:
+
+1. **At start**, on `<thing>/ems/state`: `no_rules`, because the board never holds a switch's
+   rules, then `no_config`, because it holds no reporting interval yet. `ts` is `null` when the
+   board's clock was not set yet at that moment.
+
+    ```
+    esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"no_rules","ts":null}
+    esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"no_config","ts":1796633862}
+    ```
+
+2. **Nothing on any other topic.** ESPHome publishes nothing of its own: no status, no sensor
+   states, no logs. At FLEX+ a publish outside `<thing>/` gets the board disconnected.
+
+Then play FLEX+'s part from a third terminal, and compare the answers.
+
+**Give it a reporting interval.** FLEX+ does this when you register the board. Use 60 seconds to
+see reports quickly:
+
+```sh
+mosquitto_pub -h localhost -q 1 -t '<thing>/ems/cmd' -m '{"type":"config","id":"test-1","report_interval_seconds":60}'
+```
+
+```
+esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"config","ts":1796633910,"id":"test-1"}
+```
+
+At the next whole minute the first report arrives, with no power yet; from the second on, power
+is the average over the minute. A board with one clamp sends the `_l1` keys as well:
+
+```
+esp32-ct-a1b2c3/ems/telemetry {"v":1,"ts":1796633940,"energy_import_wh":12.346,"energy_export_wh":0,"power_w":null,"energy_import_wh_l1":12.346,"energy_export_wh_l1":0,"power_w_l1":null}
+esp32-ct-a1b2c3/ems/telemetry {"v":1,"ts":1796634000,"energy_import_wh":21.546,"energy_export_wh":0,"power_w":552,"energy_import_wh_l1":21.546,"energy_export_wh_l1":0,"power_w_l1":552}
+```
+
+Put a load through a clamp, a kettle or a heater, and watch `power_w` follow it in the next
+report.
+
+**Ask for the live view**, as FLEX+ does while someone watches:
+
+```sh
+mosquitto_pub -h localhost -q 1 -t '<thing>/ems/cmd' -m '{"type":"watch","seconds":20,"id":"live-test-1"}'
+```
+
+No state message. For 20 seconds, every 2 seconds, on `<thing>/ems/live`:
+
+```
+esp32-ct-a1b2c3/ems/live {"v":1,"ts":1796634012,"power_w":2047.5,"power_w_l1":2047.5,"current_a_l1":8.9}
+```
+
+**Commands for a switch.** The board has none, and says so:
+
+```sh
+mosquitto_pub -h localhost -q 1 -t '<thing>/ems/cmd' -m '{"type":"rules","id":"test-2","max_reduce_minutes":30,"min_gap_minutes":5,"daily_cap_minutes":240,"heartbeat_timeout_minutes":3,"switch_id":0}'
+mosquitto_pub -h localhost -q 1 -t '<thing>/ems/cmd' -m "{\"type\":\"reduce\",\"id\":\"test-3\",\"until\":$(($(date +%s) + 300))}"
+mosquitto_pub -h localhost -q 1 -t '<thing>/ems/cmd' -m "{\"type\":\"heartbeat\",\"ts\":$(date +%s)}"
+```
+
+```
+esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"rules_above_ceiling","ts":1796634030,"id":"test-2","field":"switch_id"}
+esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"no_rules","ts":1796634031,"id":"test-3"}
+```
+
+and nothing for the heartbeat.
+
+**Malformed commands** get `bad_command`:
+
+```sh
+mosquitto_pub -h localhost -q 1 -t '<thing>/ems/cmd' -m 'not json'
+mosquitto_pub -h localhost -q 1 -t '<thing>/ems/cmd' -m '{"type":"config","id":"test-4","report_interval_seconds":61}'
+```
+
+The first is answered `bad_command` without an `id`; the second `bad_config` with `test-4`,
+because 61 is not one of the allowed intervals, and the board keeps reporting every 60 seconds.
+
+**Restart and reconnect.**
+
+- Press the board's EN (reset) button. It starts with `no_rules` only: it kept the interval. Its
+  counters carry on from where they were, and its first report after the start has no power.
+- Stop Mosquitto with Ctrl-C and start it again. Within a minute the board reconnects and
+  publishes its last state again.
+
+When all of this matches, the board does what FLEX+ expects of it. The
+[conformance checklist](../../../spec/conformance-checklist.md) has every rule, the switch's
+aside.
+
+## 4. Register the board in FLEX+
+
+Follow [Register in FLEX+](../../../docs/register-in-flexplus.md), with these values:
+
+| Field | Value for this board |
+|---|---|
+| **Sensor kind** | **FLEX+ MQTT device** |
+| **Device id** | `thing_name` from `flexplus-ct.yaml`, exactly |
+| **Reporting interval** | Five minutes, unless you need another |
+| **Device key** | **Certificate signing request**, made on your computer as below |
+
+The board takes its key compiled into its firmware, so make the key and the request on the
+computer you flash from, in a folder of its own, for example `~/esphome/flexplus-ct/bundle/`:
+
+```sh
+openssl req -new -newkey rsa:2048 -nodes -keyout private-key.pem -out device.csr -subj "/CN=<thing>"
+```
+
+Choose `device.csr` in the dialog and download `certificate.pem`, `AmazonRootCA1.pem` and
+`thing.json` into the same folder. With the `private-key.pem` you made, that is the bundle.
+
+Do not link the board as an actuator: it has no switch. If someone does, FLEX+ shows the
+constraints as refused, naming the switch id.
+
+## 5. Try the bundle from your computer
+
+Before the bundle goes onto the board, check that it connects. In the bundle folder, with the
+`endpoint` from `thing.json`:
+
+```sh
+mosquitto_sub -h <endpoint> -p 8883 --cafile AmazonRootCA1.pem --cert certificate.pem --key private-key.pem -i <thing> -t '<thing>/ems/cmd' -q 1 -d
+```
+
+`CONNACK (0)` followed by `SUBACK` means the endpoint, the certificate, the key and the device id
+are right. Stop it with Ctrl-C before the board connects: the two share the client id, and the
+broker throws one out for the other. While it runs, the `config` FLEX+ sent at registration may
+show up here.
+
+## 6. Connect the board to FLEX+
+
+1. **Write the bundle into `secrets.yaml`:**
+
+    ```sh
+    python3 bundle-to-secrets.py ~/esphome/flexplus-ct/bundle
+    ```
+
+    It adds `flexplus_endpoint`, `flexplus_root_ca`, `flexplus_certificate` and
+    `flexplus_private_key`, leaves the rest of `secrets.yaml` as it is, and makes the file
+    readable for you only. It stops with a warning when the bundle's device id is not the
+    `thing_name` in `flexplus-ct.yaml`.
+
+2. **Switch the broker.** In `flexplus-ct.yaml`, swap the two `connection` lines:
+
+    ```yaml
+      # connection: !include packages/connect-local.yaml
+      connection: !include packages/connect-flexplus.yaml
+    ```
+
+3. **Flash it**, over USB or, now that the board runs ESPHome, over Wi-Fi:
+
+    ```sh
+    esphome run flexplus-ct.yaml
+    ```
+
+4. **Watch the log.** Within a minute the MQTT client says it is connected, and the board
+   sends its start state, now to FLEX+:
+
+    ```
+    -> esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"no_rules","ts":1796640000}
+    ```
+
+    The board still holds the 60-second interval from your test. FLEX+ sent the registered one
+    when you registered the board, and the board missed it if it was not connected then. In
+    FLEX+, choose **Send interval again**
+    ([Send the interval again](../../../docs/register-in-flexplus.md#send-the-interval-again)),
+    and the log shows it arrive and be answered:
+
+    ```
+    <- cmd {"type":"config","id":"...","report_interval_seconds":300}
+    -> esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"config","ts":1796640060,"id":"..."}
+    ```
+
+5. **Keep the key safe.** The key is now in the board's firmware, and also in `secrets.yaml` and
+   in ESPHome's build folder `.esphome/` on your computer. Keep that folder private, off shared
+   drives and out of every repository. Delete the loose `private-key.pem` once the board
+   connects, or keep one copy in a password manager. See
+   [Keep the key safe](../../../docs/register-in-flexplus.md#keep-the-key-safe).
+
+## 7. Check it in FLEX+
+
+On the asset, under **Sensors**:
+
+1. **Last seen** shows a time, and **Last state** reads "No constraints on device", which is
+   right for a board without a switch. After the `config`, it reads "Reporting interval stored".
+2. **The first report** arrives at the next multiple of the reporting interval on the board's
+   clock, :00, :05, :10 and so on for five minutes. It has the energy counters and no power yet;
+   power comes from the second report on.
+3. **Status** turns **Online**.
+4. **The live view.** Choose **Live**. With a load through a clamp, its phase shows the power and
+   the current. Voltage and power factor stay empty: the board does not measure them.
+
+[Check it works](../../../docs/check-it-works.md) has the rest, and what each failure looks like.
+
+## Calibrate the clamps
+
+The calibration in [`packages/ct-clamp.yaml`](packages/ct-clamp.yaml) is for one SCT-013 board.
+Another clamp, burden resistor or board reads differently, and every error ends up in FLEX+'s
+energy totals. To make your own:
+
+1. In `flexplus-ct.yaml` set the logger to `level: DEBUG` and flash. The log then shows each
+   clamp's raw value: `'L1 current' - Raw AC Value: 0.090A`.
+2. Run loads you can measure with a reference, a clamp meter or a plug-in energy meter, from
+   nothing to the most the circuit carries. Note the raw value and the reference current for
+   each.
+3. Put the pairs under `calibrate_linear`, raw on the left and amps on the right, and set the
+   logger back to `INFO`.
+
+## What the board can and cannot measure
+
+- **Consumption only.** A clamp measures the size of the current, not its direction. The board
+  counts every watt as import and its export counter stays 0. On a circuit that feeds power
+  back, solar panels or a battery, FLEX+ would count the export as consumption: do not use it
+  there.
+- **Power is estimated.** The board multiplies the current by `mains_voltage`, which assumes the
+  voltage is nominal and the power factor 1. For resistive loads that is close; for motors,
+  heat pumps and power supplies it reads high. A meter that measures voltage, such as the
+  [Shelly Pro 3EM](../../shelly/pro-3em/README.md), is the choice where accuracy matters.
+- **Energy across a restart.** The counters are written to the board's flash at every report and
+  at a clean restart. After a power cut the board loses the energy since its last report, at
+  most one reporting interval, and the counters carry on from there.
+- **The clock.** The board reports only once NTP has set its clock. ESPHome cannot tell when a
+  set clock later loses its time server, so the board keeps reporting on its own clock until it
+  restarts.
+
+## When something is wrong
+
+| What you see | What it means and what to do |
+|---|---|
+| `esphome config` says `secret ... not defined` | An entry is missing from `secrets.yaml`. With `connect-flexplus.yaml`, run `bundle-to-secrets.py` (step 6) |
+| The log shows `[W][mqtt]` lines with a TLS or connection error | The broker refuses the board. Run step 5 again from your computer: when that connects and the board does not, check `thing_name` against `thing.json` and that the board reaches port 8883. See [the certificate is refused](../../../docs/check-it-works.md#the-certificate-is-refused) |
+| The board connects and drops again every few seconds | Another client uses the same device id: a `mosquitto_sub` from step 5 still running, or a second board with the same bundle |
+| Only `-x` lines, never `->` | The board is not connected to the broker. With `connect-local.yaml`, check `local_broker` in `secrets.yaml` and that Mosquitto was started with `local-broker.conf` |
+| State messages arrive but no reports | No interval held (send a `config`), or the clock is not set: the network blocks NTP. The live view refuses with `time_not_synced` in that case too |
+| The live view shows nothing, and the log no `<- cmd` | The board does not get the `watch`: check that `thing_name` is the device id registered in FLEX+ |
+| A phase reads 0 with a load on it | The clamp is around the whole cable, or on the wrong pin. With `DEBUG` logging, check its raw value changes with the load |
+| Power is far off a reference meter | Calibrate the clamp, and check `mains_voltage` |
