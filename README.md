@@ -16,6 +16,7 @@ in FLEX+.
 | Device | What FLEX+ gets | How | Manual |
 |---|---|---|---|
 | Shelly Pro 3EM, with or without its Switch add-on | A three-phase meter, and one on/off switch with the add-on | Two scripts that run on the meter itself | [devices/shelly/pro-3em](devices/shelly/pro-3em/README.md) |
+| An ESP32 with one to three CT clamps, on ESPHome | A meter, with each clamp as a phase | An ESPHome configuration flashed onto the board | [devices/esphome/ct-clamp](devices/esphome/ct-clamp/README.md) |
 | Any device built to the profile | A meter, a meter with one switch, or a battery | The vendor's own firmware | [spec](spec/README.md) |
 
 More brands will follow, each in a folder of its own under `devices/`.
@@ -35,14 +36,16 @@ More brands will follow, each in a folder of its own under `devices/`.
    what the common failures look like.
 
 For the Shelly Pro 3EM, [its manual](devices/shelly/pro-3em/README.md) walks through steps 3
-to 5 with the meter's own settings.
+to 5 with the meter's own settings. For an ESP32 with CT clamps,
+[its manual](devices/esphome/ct-clamp/README.md) walks through steps 2 to 5, from a broker on
+your own computer to FLEX+.
 
 ## What is here
 
 | Path | What it holds |
 |---|---|
 | `docs/` | The four guides of the steps above: [check your device](docs/check-your-device.md), [register in FLEX+](docs/register-in-flexplus.md), [connect to FLEX+](docs/connect-to-flexplus.md) and [check it works](docs/check-it-works.md). They hold for every device |
-| `devices/` | One folder per brand and model, with the manual and the scripts that go on the device: [Shelly Pro 3EM](devices/shelly/pro-3em/README.md) |
+| `devices/` | One folder per brand and model, with the manual and the scripts that go on the device: [Shelly Pro 3EM](devices/shelly/pro-3em/README.md), [ESP32 CT clamp sensor](devices/esphome/ct-clamp/README.md) |
 | [`spec/`](spec/README.md) | The FLEX+ MQTT profile, version 1, in chapters: [common rules](spec/common-rules.md), [meters and switches](spec/meters-and-switches.md), [storage devices](spec/storage-devices.md) and a [conformance checklist](spec/conformance-checklist.md) |
 | `tools/` | Scripts for the maintainers of this repository: [`check-shelly-scripts.sh`](tools/check-shelly-scripts.sh) keeps the Shelly scripts equal to their source, [`build-site.sh`](tools/build-site.sh) builds the documentation site |
 

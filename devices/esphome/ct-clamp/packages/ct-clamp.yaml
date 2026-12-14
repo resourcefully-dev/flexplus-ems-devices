@@ -1,0 +1,48 @@
+# One CT clamp (an SCT-013 or alike, on a burden resistor and a mid-point bias, into an ADC pin).
+# Include it once per clamp with the vars phase ("1", "2" or "3") and adc_pin, as in
+# flexplus-ct.yaml. It expects the substitution mains_voltage.
+
+sensor:
+  # The raw ADC. ct_clamp samples it itself, so it needs no schedule of its own.
+  - platform: adc
+    pin: ${adc_pin}
+    id: adc_ct_${phase}
+    attenuation: 12db
+    update_interval: never
+
+  # The RMS current through the clamp, every 2 seconds: as often as the live view shows it.
+  - platform: ct_clamp
+    sensor: adc_ct_${phase}
+    id: current_${phase}
+    name: "L${phase} current"
+    unit_of_measurement: A
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: 2s
+    filters:
+      # Calibration: the clamp circuit's RMS voltage on the left, the current a reference meter
+      # read on the right. These points are for one SCT-013 board; measure your own (see
+      # "Calibrate the clamps" in README.md).
+      - calibrate_linear:
+          - 0.005 -> 0.00
+          - 0.016 -> 0.42
+          - 0.022 -> 0.67
+          - 0.090 -> 2.59
+          - 0.160 -> 4.67
+          - 0.290 -> 8.35
+      # Below 0.1 A the reading is noise.
+      - lambda: "return x < 0.1f ? 0.0f : x;"
+    on_value:
+      then:
+        - lambda: "flexplus::meter.sample(${phase}, x, ${mains_voltage});"
+
+  # The power FLEX+ gets for this clamp, for the board's own log. It is not sent anywhere else.
+  - platform: template
+    name: "L${phase} power"
+    unit_of_measurement: W
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: "return flexplus::meter.power_now(${phase});"
