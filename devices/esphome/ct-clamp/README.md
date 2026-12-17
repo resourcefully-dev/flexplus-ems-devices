@@ -19,12 +19,16 @@ You test it in two stages, so a mistake shows up where it is cheap:
 
 | File | What it does |
 |---|---|
-| [`flexplus-ct.yaml`](flexplus-ct.yaml) | The board: Wi-Fi, which broker, which clamps. The only YAML you edit; the lines to change are marked `EDIT` |
+| [`flexplus-ct.yaml`](flexplus-ct.yaml) | Your board: its device id, and a list of the parts below it uses. The only YAML you edit; the lines to change are marked `EDIT` and `OPTIONAL` |
 | [`flexplus_profile.h`](flexplus_profile.h) | The profile: reports on a fixed clock, the live view, the answers to every command, the counters kept across a restart |
+| [`packages/board.yaml`](packages/board.yaml) | The ESP32 itself: its names, its log, its Wi-Fi network and its hotspot |
 | [`packages/flexplus-profile.yaml`](packages/flexplus-profile.yaml) | Wires the profile to the clock, the MQTT client and a once-a-second schedule |
 | [`packages/ct-clamp.yaml`](packages/ct-clamp.yaml) | One clamp: the ADC pin, the current, its calibration |
 | [`packages/connect-local.yaml`](packages/connect-local.yaml) | The broker on your computer: plain MQTT, port 1883 |
 | [`packages/connect-flexplus.yaml`](packages/connect-flexplus.yaml) | FLEX+'s broker: MQTT over TLS, port 8883, with the board's certificate |
+| [`packages/wifi-second.yaml`](packages/wifi-second.yaml) | Optional: a second Wi-Fi network |
+| [`packages/api.yaml`](packages/api.yaml) | Optional: Home Assistant, and the board's log over Wi-Fi |
+| [`packages/ota.yaml`](packages/ota.yaml) | Optional: new firmware over Wi-Fi |
 | [`secrets.example.yaml`](secrets.example.yaml) | The layout of `secrets.yaml`, which holds the passwords and, later, the key |
 | [`find-device-id.py`](find-device-id.py) | Shows the board plugged in over USB and suggests a unique device id, from its MAC address |
 | [`bundle-to-secrets.py`](bundle-to-secrets.py) | Writes the bundle FLEX+ issues into `secrets.yaml` |
@@ -145,21 +149,26 @@ device id and certificate: one board is one MQTT connection, which is one device
 
 3. Set `mains_voltage` (230 in most of Europe), and list your clamps under `packages`: one
    `clamp_` entry per clamp, with its `phase` and its `adc_pin`. Uncomment the entries for a
-   second and a third clamp.
+   second and a third clamp. To call a clamp by its circuit in the board's log and in Home
+   Assistant, add its name under `vars`, for example `circuit: "Kitchen"`. FLEX+ keeps showing
+   L1 to L3.
 
 4. Copy `secrets.example.yaml` to `secrets.yaml` and fill it in:
 
     | Entry | What to put | Needed |
     |---|---|---|
     | `wifi_ssid`, `wifi_password` | The Wi-Fi network the board joins | Yes |
-    | `ap_password` | A password of your own, at least 8 characters, for the hotspot the board opens when it cannot reach that network | Yes |
+    | `ap_password` | A password of your own, at least 8 characters, for the hotspot the board opens when it cannot reach its Wi-Fi | Yes |
     | `local_broker` | The address of the computer you test from (`ipconfig getifaddr en0` on a Mac) | For step 3 |
-    | `api_encryption_key` | A key from `openssl rand -base64 32` | Optional: for Home Assistant, and the board's log over Wi-Fi |
-    | `ota_password` | A password of your own | Optional: for new firmware over Wi-Fi |
+    | `api_encryption_key` | A key from `openssl rand -base64 32` | With the `api` line: for Home Assistant, and the board's log over Wi-Fi |
+    | `ota_password` | A password of your own | With the `ota` line: for new firmware over Wi-Fi |
+    | `wifi2_ssid`, `wifi2_password` | A second network the board may join | With the `wifi_second` line |
 
-    FLEX+ uses neither of the two optional ones. To do without one, delete its block, `api:` or
-    `ota:`, from `flexplus-ct.yaml`: while the block is there, ESPHome stops on the missing
-    entry. Without `ota:` you always flash over USB, and without `api:` you read the log over USB.
+    The last three are optional, and FLEX+ uses none of them. Each belongs to one line under
+    `packages` in `flexplus-ct.yaml`. Put a `#` in front of that line to do without it, or take
+    the `#` away to use it. `api` and `ota` are on to begin with, and `wifi_second` is off. While
+    a line is on, ESPHome stops when its entry is missing. Without `ota` you always flash over
+    USB, and without `api` you read the log over USB.
 
 5. Check the configuration:
 
@@ -356,7 +365,7 @@ show up here.
       connection: !include packages/connect-flexplus.yaml
     ```
 
-3. **Flash it**, over USB or, if you kept the `ota:` block, over Wi-Fi:
+3. **Flash it**, over USB or, if you kept the `ota` line, over Wi-Fi:
 
     ```sh
     esphome run flexplus-ct.yaml
@@ -407,8 +416,9 @@ The calibration in [`packages/ct-clamp.yaml`](packages/ct-clamp.yaml) is for one
 Another clamp, burden resistor or board reads differently, and every error ends up in FLEX+'s
 energy totals. To make your own:
 
-1. In `flexplus-ct.yaml` set the logger to `level: DEBUG` and flash. The log then shows each
-   clamp's raw value: `'L1 current' - Raw AC Value: 0.090A`.
+1. In `packages/board.yaml` set the logger to `level: DEBUG` and flash. The log then shows each
+   clamp's raw value: `'L1 current' - Raw AC Value: 0.090A`, or the circuit's name in
+   place of L1.
 2. Run loads you can measure with a reference, a clamp meter or a plug-in energy meter, from
    nothing to the most the circuit carries. Note the raw value and the reference current for
    each.

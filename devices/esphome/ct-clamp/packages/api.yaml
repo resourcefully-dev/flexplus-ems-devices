@@ -1,0 +1,8 @@
+# OPTIONAL: Home Assistant, and the board's log over Wi-Fi. FLEX+ does not use it. It expects
+# api_encryption_key in secrets.yaml.
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+  # Nothing in Home Assistant has to connect for the board to keep running.
+  reboot_timeout: 0s

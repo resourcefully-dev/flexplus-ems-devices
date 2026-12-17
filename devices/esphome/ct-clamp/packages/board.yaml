@@ -1,0 +1,31 @@
+# The board itself: its names, its chip, its log and the Wi-Fi network it joins.
+# It expects the substitution thing_name, and wifi_ssid, wifi_password and ap_password in
+# secrets.yaml.
+
+esphome:
+  # Both come from the device id, so two boards never share a name on the network or in Home
+  # Assistant.
+  name: ${thing_name}
+  friendly_name: FLEX+ ${thing_name}
+
+esp32:
+  board: esp32dev
+  framework:
+    # ESP-IDF is the framework that does mutual TLS with a client certificate.
+    type: esp-idf
+
+logger:
+  level: INFO
+
+wifi:
+  # A list, so that wifi-second.yaml can add a network to it.
+  networks:
+    - ssid: !secret wifi_ssid
+      password: !secret wifi_password
+  # When no network can be reached, the board opens a hotspot of its own with a page to pick
+  # another one.
+  ap:
+    ssid: ${thing_name}
+    password: !secret ap_password
+
+captive_portal:
