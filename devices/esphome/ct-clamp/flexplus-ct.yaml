@@ -2,17 +2,21 @@
 # The manual is README.md in this folder. The lines to change are marked "EDIT".
 
 substitutions:
-  # EDIT: the device id you register in FLEX+. It is the MQTT client id and the first part of
-  # every topic, so it has to match FLEX+ character for character. 1 to 128 characters from
-  # A-Z a-z 0-9 : _ -
+  # EDIT: the device id. Any name you like, as long as no other device has it: up to 31
+  # lowercase letters, digits and hyphens. "python3 find-device-id.py" suggests a unique one for
+  # the board plugged in over USB. It is the MQTT client id and the first part of every topic, so
+  # register the board in FLEX+ under exactly this id. It also names the board on your network,
+  # its hotspot and its device in Home Assistant.
   thing_name: esp32-ct-0001
   # EDIT: the nominal voltage of the circuits the clamps are on. A clamp measures current only;
   # power is that current times this voltage.
   mains_voltage: "230"
 
 esphome:
-  name: flexplus-ct
-  friendly_name: FLEX+ CT clamp sensor
+  # Both come from the device id, so two boards never share a name on the network or in Home
+  # Assistant.
+  name: ${thing_name}
+  friendly_name: FLEX+ ${thing_name}
 
 esp32:
   board: esp32dev
@@ -29,18 +33,21 @@ wifi:
   # When the network above cannot be reached, the board opens a hotspot of its own with a page
   # to pick another one.
   ap:
-    ssid: FLEX+ CT sensor
+    ssid: ${thing_name}
     password: !secret ap_password
 
 captive_portal:
 
-# For logs and updates over the network from the ESPHome command line.
+# OPTIONAL: Home Assistant, and the board's log over Wi-Fi. FLEX+ does not use it. Without it,
+# delete this block; secrets.yaml then needs no api_encryption_key.
 api:
   encryption:
     key: !secret api_encryption_key
   # Nothing in Home Assistant has to connect for the board to keep running.
   reboot_timeout: 0s
 
+# OPTIONAL: new firmware over Wi-Fi. FLEX+ does not use it. Without it, delete this block and
+# always flash over USB; secrets.yaml then needs no ota_password.
 ota:
   - platform: esphome
     password: !secret ota_password
