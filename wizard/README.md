@@ -61,7 +61,8 @@ Afterwards, [check that it works](../docs/check-it-works.md) in FLEX+.
 The readings depend on your clamps. To
 [calibrate them](../devices/esphome/ct-clamp/README.md#calibrate-the-clamps), edit
 `packages/ct-clamp.yaml` in the device's folder and flash again. The wizard never changes that
-file. It does write `flexplus-ct.yaml` again, so leave that one to the wizard.
+file. It does write `flexplus-ct.yaml` again, and brings `flexplus_profile.h` up to date with your
+copy of this repository, so leave those two to the wizard.
 
 ## Where your data is
 

@@ -207,6 +207,15 @@ class Walk(Served):
         self.assertEqual(status, 409)
         self.assertIn("no relay", answer["error"])
 
+    def test_an_older_profile_is_brought_up_to_date(self):
+        device = self.create()
+        self.configure(device)
+        file = self.app.workspace.folder(self.page.get(device)[1]["id"]) / "flexplus_profile.h"
+        new = file.read_bytes()
+        file.write_bytes(b"// an older one")
+        self.job(self.page.post(f"{device}/config")[1]["job"])
+        self.assertEqual(file.read_bytes(), new)
+
     def test_missing_tool(self):
         self.app.runner.missing.add("mosquitto")
         tools = {tool["name"]: tool["found"] for tool in self.page.get("status")[1]["tools"]}

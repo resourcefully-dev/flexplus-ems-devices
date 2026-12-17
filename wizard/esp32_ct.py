@@ -59,6 +59,16 @@ def copy_files(folder):
     shutil.copy(SOURCE / "flexplus_profile.h", folder / "flexplus_profile.h")
 
 
+def update_profile(folder):
+    """Bring flexplus_profile.h up to date with the repository's. No one edits it, and a folder made
+    before a fix would keep the fault. Returns whether it changed."""
+    new, path = (SOURCE / "flexplus_profile.h").read_bytes(), folder / "flexplus_profile.h"
+    if path.is_file() and path.read_bytes() == new:
+        return False
+    path.write_bytes(new)
+    return True
+
+
 # --- What the installer fills in -------------------------------------------------------------
 
 

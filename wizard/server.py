@@ -186,9 +186,10 @@ class App:
             if connection:
                 def change(state):
                     state["connection"] = connection
+                    updated = esp32_ct.update_profile(folder)
                     if esp32_ct.write_yaml(folder, state) and connection == "local":
                         return ("config", "flash", "connected")  # it was set for FLEX+
-                    return ()
+                    return ("flash", "local", "connected") if updated else ()
                 self.update(device_id, change)
             job = self.jobs.start(name, steps, cwd=str(folder), secrets=esp32_ct.secret_values(folder), **options)
             job.device_id, job.gives_way = device_id, gives_way

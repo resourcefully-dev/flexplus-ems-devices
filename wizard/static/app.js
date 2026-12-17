@@ -636,7 +636,7 @@ function check() {
     brokerStop.parentNode.hidden = !on;
     for (const [name, node] of Object.entries(asks)) {
       const relay = !["interval", "live"].includes(name);
-      node.disabled = !on || !test.heard || (relay && !device.relay.on) || (["reduce", "release"].includes(name) && test.answers.rules !== "rules");
+      node.disabled = !on || (relay && !device.relay.on) || (["reduce", "release"].includes(name) && test.answers.rules !== "rules");
     }
     if (test) {
       list.replaceChildren(
