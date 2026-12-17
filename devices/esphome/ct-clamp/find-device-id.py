@@ -24,6 +24,15 @@ from pathlib import Path
 PREFIX = "esp32-ct-"
 CHIP = "ESP32"  # the chip flexplus-ct.yaml is for, as esptool names it
 
+
+class BoardError(Exception):
+    """The board could not be read. output holds what esptool said, if it ran."""
+
+    def __init__(self, message, output=""):
+        super().__init__(message)
+        self.output = output
+
+
 BOLD, DIM, GREEN, YELLOW, CYAN = "1", "2", "1;32", "1;33", "36"
 USE_COLOUR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 
@@ -52,13 +61,51 @@ def find_esptool():
         return found
     esphome = shutil.which("esphome")
     if not esphome:
-        fail("neither esptool nor esphome was found. Install ESPHome first")
+        raise BoardError("neither esptool nor esphome was found. Install ESPHome first")
     esphome = Path(esphome).resolve()
     folders = [esphome.parent, esphome.parent.parent / "libexec" / "bin"]  # pip or pipx, Homebrew
     for folder in folders:
         if (folder / "esptool").is_file():
             return str(folder / "esptool")
-    fail("esptool was not found next to ESPHome. Install it with: pip install esptool")
+    raise BoardError("esptool was not found next to ESPHome. Install it with: pip install esptool")
+
+
+def read_board(port=None):
+    """Read the board on the port, or on the first port that has one, and return what it is:
+    port, family (as esptool names it, "ESP32"), chip, features, crystal, mac, device_id, and
+    supported: whether the family is the one flexplus-ct.yaml is for. Raises BoardError."""
+    command = [find_esptool()]
+    if port:
+        command += ["--port", port]
+    command.append("read-mac")
+    result = subprocess.run(
+        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    )
+    match = re.search(r"MAC:\s+((?:[0-9a-f]{2}:){5}[0-9a-f]{2})\s*$", result.stdout, re.MULTILINE | re.IGNORECASE)
+    if result.returncode != 0 or not match:
+        raise BoardError(
+            "could not read the board. Check that it is plugged in with a USB cable that carries "
+            "data, and that no other program, such as esphome logs, is using its port",
+            result.stdout.strip(),
+        )
+
+    def detail(name):
+        found = re.search(rf"^{name}:\s+(.+?)\s*$", result.stdout, re.MULTILINE)
+        return found.group(1) if found else "unknown"
+
+    mac = match.group(1).lower()
+    connected = re.search(r"Connected to (\S+) on (.+?):?\s*$", result.stdout, re.MULTILINE)
+    family = connected.group(1) if connected else None
+    return {
+        "port": connected.group(2) if connected else port or "unknown",
+        "family": family,
+        "chip": detail("Chip type"),
+        "features": detail("Features"),
+        "crystal": detail("Crystal frequency"),
+        "mac": mac,
+        "device_id": PREFIX + mac.replace(":", "")[-6:],
+        "supported": family == CHIP,
+    }
 
 
 def main():
@@ -66,50 +113,36 @@ def main():
         sys.stdout.reconfigure(errors="replace")  # a terminal without the icons still works
     if len(sys.argv) > 2 or (len(sys.argv) == 2 and sys.argv[1].startswith("-")):
         fail("usage: python3 find-device-id.py [port]")
-    command = [find_esptool()]
-    if len(sys.argv) == 2:
-        command += ["--port", sys.argv[1]]
-    command.append("read-mac")
 
     print("🔍 Reading the board...", flush=True)
-    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    match = re.search(r"MAC:\s+((?:[0-9a-f]{2}:){5}[0-9a-f]{2})\s*$", result.stdout, re.MULTILINE | re.IGNORECASE)
-    if result.returncode != 0 or not match:
-        print(result.stdout.strip(), file=sys.stderr)
-        fail(
-            "could not read the board. Check that it is plugged in with a USB cable that carries "
-            "data, and that no other program, such as esphome logs, is using its port"
-        )
-
-    mac = match.group(1).lower()
-    device_id = PREFIX + mac.replace(":", "")[-6:]
-    connected = re.search(r"Connected to (\S+) on (.+?):?\s*$", result.stdout, re.MULTILINE)
-
-    def detail(name):
-        found = re.search(rf"^{name}:\s+(.+?)\s*$", result.stdout, re.MULTILINE)
-        return found.group(1) if found else "unknown"
+    try:
+        board = read_board(sys.argv[1] if len(sys.argv) == 2 else None)
+    except BoardError as error:
+        if error.output:
+            print(error.output, file=sys.stderr)
+        fail(error)
 
     print()
     print(colour("Your board", BOLD))
     print()
-    row("🔌", "Port", connected.group(2) if connected else "unknown")
-    row("🧠", "Chip", detail("Chip type"), CYAN)
-    row("📡", "Features", detail("Features"))
-    row("💎", "Crystal", detail("Crystal frequency"))
-    row("📇", "MAC address", mac)
-    row("🆔", "Device id", device_id, GREEN)
+    row("🔌", "Port", board["port"])
+    row("🧠", "Chip", board["chip"], CYAN)
+    row("📡", "Features", board["features"])
+    row("💎", "Crystal", board["crystal"])
+    row("📇", "MAC address", board["mac"])
+    row("🆔", "Device id", board["device_id"], GREEN)
     print()
-    if connected and connected.group(1) == CHIP:
+    if board["supported"]:
         print(f"✅ {colour('This chip is the one flexplus-ct.yaml is made for.', GREEN)}")
-    elif connected:
+    elif board["family"]:
         print(
-            f"❗ {colour(f'This is an {connected.group(1)}, and flexplus-ct.yaml is for an {CHIP}.', YELLOW)}\n"
+            f"❗ {colour('This is an ' + board['family'] + ', and flexplus-ct.yaml is for an ' + CHIP + '.', YELLOW)}\n"
             "   Change the board and the clamps' adc_pin in it before you flash."
         )
     print()
     print("To use this device id, set it in flexplus-ct.yaml:")
     print()
-    print(f"  {colour('thing_name:', CYAN)} {colour(device_id, GREEN)}")
+    print(f"  {colour('thing_name:', CYAN)} {colour(board['device_id'], GREEN)}")
 
 
 if __name__ == "__main__":
