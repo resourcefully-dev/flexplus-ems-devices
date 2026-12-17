@@ -643,7 +643,7 @@ function check() {
     const seen = test || { answers: {}, reports: 0 };
     list.replaceChildren(
       item(seen.interval, "The board confirms the interval", "interval"),
-      item(seen.reports >= 2 && seen.power, `Two reports arrive on the whole minute, the second with power (${Math.min(seen.reports, 2)} of 2)`),
+      item(seen.reports >= 2 && seen.power, `Two reports arrive by themselves after that, one each whole minute (${Math.min(seen.reports, 2)} of 2)`),
       item(seen.live, "The live view arrives", "live"));
     relayList.replaceChildren(...(device.relay.on ? [
       item(seen.answers.rules === "rules", "The board stores the rules", "rules"),
