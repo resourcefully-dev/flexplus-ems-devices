@@ -23,6 +23,9 @@ static void run(flexplus::Meter &m, int n, float amps) {
   for (int i = 0; i < n; i++) { clk.t++; fake_millis += 1000; if (clk.t % 2 == 0) { m.sample(1, amps, 230); m.live_tick(); } m.tick(); }
 }
 
+// Connect as ESPHome does: it runs on_connect before its client takes messages, and the ticks go on after.
+static void connect(flexplus::Meter &m) { C->connected = false; m.on_connect(); C->connected = true; m.tick(); }
+
 // A relay as ESPHome's switch is one: it tells the meter of every change, and only of a change.
 struct Relay {
   flexplus::Meter *meter = nullptr;
@@ -40,7 +43,7 @@ struct Board {
     if (begin_first) m.begin("acme-em-0042", &clk);
     m.set_switch([this](bool on) { relay.write(on); });
     if (!begin_first) m.begin("acme-em-0042", &clk);
-    m.on_connect();
+    connect(m);
   }
   std::vector<mqtt::Msg> cmd(const std::string &payload) { since(); m.on_command(payload); return since(); }
   void beat() { m.on_command("{\"type\":\"heartbeat\",\"ts\":" + std::to_string(clk.t) + "}"); }
@@ -287,7 +290,7 @@ static void switch_tests() {
       expect(says(b.reduce(600), "min_gap", false, "red"), "cut off while reduced: the gap counts from the last write, at 60 s");
       clk.t++; b.beat(); expect(says(b.reduce(600), "reduce", true, "red"), "299 s after it min_gap, 300 s after it reduce");
       int n = b.wait(400, true, v); expect(n == 120 && says(v, "daily_cap", false, ""), "and 60 s of it counted"); }
-    { since(); Board b(NOON + 43200 + 600); v = since(); expect(says(v, "boot", false, ""), "rules and interval held: boot only");
+    { since(); Board b(NOON + 43200 + 600); v = since(); expect(v.size() == 2 && says({v[0]}, "boot", false, "") && v[1].topic == "acme-em-0042/ems/telemetry", "rules and interval held: boot only, then the report of this minute");
       b.beat(); b.reduce(600); int n = b.wait(400, true, v); expect(n == 180 && says(v, "daily_cap", false, ""), "a count of an earlier day is zero"); }
     // Reset right after the relay moved.
     wipe(); { Board b(NOON); b.rules(30, 5, 240, 3); b.beat(); b.reduce(600); pending.clear(); }
@@ -300,7 +303,7 @@ static void switch_tests() {
     { Board b(NOON); v = since(); expect(v.size() == 2 && has(v[0], "\"reason\":\"no_rules\""), "stored rules above a ceiling count as none"); }
     // The same flash without the relay: the rules are not the board's any more.
     wipe(); { Board b(NOON); b.rules(30, 5, 240, 3); } since();
-    { flexplus::Meter m; m.begin("acme-em-0042", &clk); m.on_connect(); v = since(); expect(has(v[0], "\"reason\":\"no_rules\""), "flashed again without the relay: no_rules");
+    { flexplus::Meter m; m.begin("acme-em-0042", &clk); connect(m); v = since(); expect(has(v[0], "\"reason\":\"no_rules\""), "flashed again without the relay: no_rules");
       m.on_command(R"({"type":"reduce","id":"red","until":1999999999})"); expect(says(since(), "no_rules", false, "red"), "and reduce is answered no_rules"); }
   }
 
@@ -308,7 +311,7 @@ static void switch_tests() {
   {
     wipe(); Board b(NOON); b.rules(30, 5, 240, 3); b.beat(); b.reduce(60); since();
     C->connected = false; run(b.m, 70, 1.0f); expect(since().empty() && !b.relay.on, "the relay turns off at until without the broker");
-    C->connected = true; b.m.on_connect(); v = since(); show(v);
+    connect(b.m); v = since(); show(v);
     expect(says(v, "until_passed", false, "") && has(v[0], "\"ts\":" + std::to_string(NOON + 60)), "and the reconnect tells FLEX+, with the time it happened");
   }
 }
@@ -318,7 +321,9 @@ int main() {
   const std::string T = "esp32-ct-0001/ems/";
   m.begin("esp32-ct-0001", &clk);
   std::cout << "Start, clock not set\n";
-  m.on_connect(); auto v = since(); show(v);
+  // As ESPHome connects: nothing goes out from on_connect itself, and nothing is lost.
+  C->connected = false; m.on_connect(); m.tick(); expect(since().empty(), "nothing is sent before the client is connected");
+  C->connected = true; m.tick(); auto v = since(); show(v);
   expect(v.size() == 2 && has(v[0], "\"reason\":\"no_rules\"") && has(v[1], "\"reason\":\"no_config\""), "no_rules then no_config");
   expect(v[0].topic == T + "state" && v[0].qos == 1 && v[0].retain && has(v[0], "\"ts\":null") && has(v[0], "\"v\":1,"), "state: retained, QoS 1, ts null, v integer");
   m.on_command("{\"type\":\"watch\",\"seconds\":10,\"id\":\"w0\"}"); v = since(); show(v);
@@ -384,7 +389,7 @@ int main() {
   std::cout << "Reconnect\n";
   C->connected = false; run(m, 61, 8.0f); v = since();
   expect(v.empty(), "nothing goes out while disconnected (report dropped)");
-  C->connected = true; m.on_connect(); v = since(); show(v);
+  connect(m); v = since(); show(v);
   expect(v.size() == 1 && v[0].retain && has(v[0], "\"id\":\"c60f\""), "last state republished, retained, as it was");
   run(m, 60, 8.0f); v = since(); reps.clear(); for (auto &x : v) if (x.topic == T + "telemetry") reps.push_back(x); show(reps);
   expect(reps.size() == 1 && has(reps[0], "\"power_w\":1840"), "report after a dropped one averages over the gap");
@@ -400,7 +405,7 @@ int main() {
 
   std::cout << "Restart\n";
   double before = std::stod(reps.back().payload.substr(reps.back().payload.find("energy_import_wh\":") + 18));
-  flexplus::Meter m2; m2.begin("esp32-ct-0001", &clk); m2.on_connect(); v = since(); show(v);
+  flexplus::Meter m2; m2.begin("esp32-ct-0001", &clk); connect(m2); v = since(); show(v);
   expect(v.size() == 1 && has(v[0], "\"reason\":\"no_rules\""), "start with a stored interval: no_rules only");
   run(m2, 600, 8.0f); v = since(); reps.clear(); for (auto &x : v) if (x.topic == T + "telemetry") reps.push_back(x); show(reps);
   expect(reps.size() == 2 && has(reps[0], "\"power_w\":null"), "first report after a restart: null averages");
