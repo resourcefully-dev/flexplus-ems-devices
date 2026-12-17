@@ -12,13 +12,15 @@ permissions:
 
 jobs:
   wizard:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - python-version: "3.9"
+            os: ubuntu-24.04 # later ones have no Python 3.9
           - python-version: "3.12"
+            os: ubuntu-latest
             esphome: true
     steps:
       - uses: actions/checkout@v4
