@@ -17,8 +17,8 @@
 //   flexplus::meter.switch_changed(<on>);              whenever the relay turned on or off
 //
 // The relay on is "reduced". It is off at every start, and off again whenever anything but a
-// reduce turns it on. A clock that goes back while reduced counts as lost, and the longest
-// reduction is also measured on millis(), so no time server can stretch a reduction.
+// reduce turns it on. A clock that goes back more than a few seconds while reduced counts as lost,
+// and the longest reduction is also measured on millis(), so no time server can stretch one.
 //
 // A CT clamp measures the size of the current and not its direction, so the board counts every
 // watt as import and its export counter stays 0. Power is the current times a nominal voltage.
@@ -56,6 +56,9 @@ static const size_t ID_MAX_LEN = 64;
 static const int64_t DAY_SECONDS = 86400;
 // While reduced, the daily count and the end so far are written at least this often.
 static const int64_t DAY_SAVE_SECONDS = 60;
+// A clock this far back, or less, was corrected: every time sync steps it a little. Further back
+// is another clock, and what was measured on the old one does not hold.
+static const int64_t CLOCK_TOLERANCE_SECONDS = 5;
 
 // The five relay rules in the order the profile checks them, with the ceilings the board holds
 // itself: only new firmware changes them, so FLEX+ cannot cut a circuit without limit.
@@ -251,7 +254,7 @@ class Meter {
   // reaches a multiple of the reporting interval.
   void tick() {
     this->check_switch();
-    this->check_day();
+    this->settle_clock();
     if (!this->synced() || this->interval_ == 0)
       return;
     int64_t now = this->now();
@@ -360,7 +363,9 @@ class Meter {
   int64_t now() const { return (int64_t) this->clock_->now().timestamp; }
   // Synced, and not gone back since the last check of a running reduction: every limit on the
   // reduction would move away with it, so such a clock counts as lost until the relay is off.
-  bool clock_ok() const { return this->synced() && (!this->reduced_ || this->now() >= this->accrued_at_); }
+  bool clock_ok() const {
+    return this->synced() && (!this->reduced_ || this->now() >= this->accrued_at_ - CLOCK_TOLERANCE_SECONDS);
+  }
 
   bool live_ok(const Phase &p, uint32_t now_ms) const {
     return p.active && !std::isnan(p.watts) && now_ms - p.last_sample_ms <= LIVE_MAX_AGE_MS;
@@ -388,15 +393,16 @@ class Meter {
   bool has_rules() const { return this->set_relay_ && this->rules_held_; }
   int64_t rule_seconds(RuleIndex rule) const { return (int64_t) this->rules_.value[rule] * 60; }
 
-  // Count the reduced seconds up to t in t's UTC day. Only a later day starts from zero: a clock
-  // that goes back across midnight does not give the day's cap back.
+  // Count the reduced seconds up to t in t's UTC day. Seconds a corrected clock repeats count once.
   void accrue(int64_t t) {
+    if (this->reduced_)
+      t = std::max(t, this->accrued_at_);
     int64_t day = t / DAY_SECONDS;
     if (day > this->used_day_) {
       this->used_day_ = day;
-      this->used_ = this->reduced_ ? std::max<int64_t>(0, t - std::max(this->accrued_at_, day * DAY_SECONDS)) : 0;
+      this->used_ = this->reduced_ ? t - std::max(this->accrued_at_, day * DAY_SECONDS) : 0;
     } else if (this->reduced_) {
-      this->used_ += std::max<int64_t>(0, t - this->accrued_at_);
+      this->used_ += t - this->accrued_at_;
     }
     this->accrued_at_ = t;
   }
@@ -468,30 +474,30 @@ class Meter {
       this->save_day(this->accrued_at_);
   }
 
-  // A clock that jumped ahead and was corrected leaves the last reduction's end in the future, and
-  // would hold back every reduce until then. When the clock passes into a new UTC day and the end
-  // is still ahead, it counts as now: the gap starts over, and a count held for a later day goes.
-  void check_day() {
-    if (!this->synced())
+  // While released, let go of times that lie ahead of the clock: they come from a clock that no
+  // longer holds. A heartbeat is dropped. The last reduction's end becomes now, so one whole gap
+  // follows. A later day's count becomes today's, so the cap is back tomorrow.
+  void settle_clock() {
+    if (!this->synced() || this->reduced_)
       return;
     int64_t t = this->now();
-    int64_t day = t / DAY_SECONDS;
-    bool new_day = this->seen_day_ >= 0 && day > this->seen_day_;
-    this->seen_day_ = day;
-    if (!new_day || this->reduced_ || this->last_release_ <= t)
-      return;
-    if (this->used_day_ > day) {
-      this->used_day_ = day;
-      this->used_ = 0;
-    }
-    this->last_release_ = t;
-    this->save_day(t);
+    if (this->last_heartbeat_ > t + CLOCK_TOLERANCE_SECONDS)
+      this->last_heartbeat_ = 0;
+    bool end_ahead = this->last_release_ > t + CLOCK_TOLERANCE_SECONDS;
+    bool day_ahead = this->used_day_ > t / DAY_SECONDS;
+    if (end_ahead)
+      this->last_release_ = t;
+    if (day_ahead)
+      this->used_day_ = t / DAY_SECONDS;
+    if (end_ahead || day_ahead)
+      this->save_day(this->last_release_);
   }
 
   void handle_heartbeat(JsonObject cmd, const std::string &id) {
     if (!cmd["ts"].is<double>()) {
       this->publish_state("bad_command", id);
     } else if (this->synced()) {
+      this->settle_clock();  // Or a held time ahead of the clock would win from this heartbeat.
       // Never later than the board's own clock, so a replayed or early heartbeat buys nothing.
       this->last_heartbeat_ = std::max(this->last_heartbeat_, std::min(cmd["ts"].as<double>(), (double) this->now()));
     }
@@ -514,6 +520,7 @@ class Meter {
   }
 
   void handle_reduce(JsonObject cmd, const std::string &id) {
+    this->settle_clock();
     const char *reason = this->rejection(cmd);
     if (reason != nullptr) {
       this->publish_state(reason, id);
@@ -525,8 +532,6 @@ class Meter {
       this->reduced_ = true;
       this->reduced_since_ = t;
       this->reduced_since_ms_ = esphome::millis();
-      // A heartbeat held from before the clock went back would otherwise outlast its timeout.
-      this->last_heartbeat_ = std::min(this->last_heartbeat_, (double) t);
       // Written before the relay moves: if the board resets on it, the gap and the count hold.
       this->save_day(t);
     }
@@ -684,7 +689,6 @@ class Meter {
   double last_heartbeat_{0};  // 0: none held
   int64_t used_day_{-1};
   int64_t used_{0};        // reduced seconds in used_day_, up to accrued_at_
-  int64_t seen_day_{-1};   // the UTC day at the last synced tick; -1: none since the start
   int64_t accrued_at_{0};  // while reduced, the last synced check
   int64_t day_saved_at_{0};
 };

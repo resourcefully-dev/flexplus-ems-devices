@@ -510,17 +510,16 @@ energy totals. To make your own:
   heartbeat timeout. None of this needs the connection to FLEX+.
 - **The longest reduction does not depend on the time server.** The board also measures it on its
   own counter, which runs whatever its clock says.
-- **A clock that goes back ends a reduction**, as a clock that is lost does, because the end time
-  and the heartbeat timeout would move away with it. The state says `time_not_synced`, and FLEX+
-  can ask again once the shortest gap has passed.
-- **A clock that jumped ahead can block reductions for the rest of the day.** When a time server
-  gives a date far ahead during a reduction and is then corrected, the end of that reduction lies
-  in the future, and the board refuses every reduction with `min_gap`. At the next midnight UTC
-  it lets go of that end, and the shortest gap starts over. The load runs all that time.
+- **A clock that goes back more than 5 seconds ends a reduction**, as a clock that is lost does,
+  because the end time and the heartbeat timeout would move away with it. The state says
+  `time_not_synced`, and FLEX+ can ask again once the shortest gap has passed. Smaller steps are
+  ordinary corrections and change nothing.
+- **The gap between reductions and the daily cap are only as good as the clock.** The board counts
+  them on the clock from the time server. When that clock was wrong and is corrected, the board
+  starts the gap over, and keeps the minutes it counted for the rest of the day (UTC).
 - **It is off at every start**, a power cut and new firmware included.
 - **The board keeps the rules**, the day's reduced minutes and the end of the last reduction
-  across a restart, so a restart does not reset the daily cap or the gap between reductions. A
-  clock that goes back a day does not reset the cap either.
+  across a restart, so a restart does not reset the daily cap or the gap between reductions.
 - **Someone switching it off in Home Assistant** ends the reduction; FLEX+ shows "Relay switched
   off outside the script". Someone switching it on there does nothing: the board switches it off
   again at once.
@@ -558,7 +557,6 @@ energy totals. To make your own:
 | State messages arrive but no reports | No interval held (send a `config`), or the clock is not set: the network blocks NTP. The live view refuses with `time_not_synced` in that case too |
 | The live view shows nothing, and the log no `<- cmd` | The board does not get the `watch`: check that `thing_name` is the device id registered in FLEX+ |
 | A `reduce` is answered `no_rules` on a board with a relay | The board holds no rules. At FLEX+, link it as an actuator (step 7). In the local test, send the `rules` first |
-| Every `reduce` is refused with `min_gap`, long after the last reduction | The board's clock jumped ahead during a reduction and was corrected. It clears at the next midnight UTC, with the board left on |
 | `rules_above_ceiling` with `"field":"switch_id"` | The `relay` entry in `flexplus-ct.yaml` is still commented out, or the rules name another switch than 0 |
 | The relay is on after a start, and off when reduced | The relay board is active low: set `relay_inverted` to `"true"` |
 | A phase reads 0 with a load on it | The clamp is around the whole cable, or on the wrong pin. With `DEBUG` logging, check its raw value changes with the load |
