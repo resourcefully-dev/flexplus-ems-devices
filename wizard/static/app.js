@@ -1,0 +1,847 @@
+// The wizard's page. No build step and no library: h() makes elements, each step is a function
+// that fills the page, and paint functions update what changes while a command runs.
+"use strict";
+
+const DOCS = "https://github.com/resourcefully-dev/flexplus-ems-devices/blob/main/";
+const MANUAL = DOCS + "devices/esphome/ct-clamp/README.md";
+const STEPS = ["Start", "Device type", "Connect the board", "Electrical data", "Network and passwords", "Check", "Connect to FLEX+"];
+const MAC = /Mac/.test(navigator.platform);
+const INSTALL = {
+  esphome: MAC ? "brew install esphome" : "pip install esphome",
+  mosquitto: MAC ? "brew install mosquitto" : "sudo apt install mosquitto",
+  mosquitto_sub: MAC ? "brew install mosquitto" : "sudo apt install mosquitto-clients",
+  mosquitto_pub: MAC ? "brew install mosquitto" : "sudo apt install mosquitto-clients",
+  openssl: MAC ? "brew install openssl" : "sudo apt install openssl",
+};
+
+const page = document.getElementById("page");
+let status = null; // what the wizard says of this computer
+let device = null; // the device being set up
+let board = null; // a board that was read and has no folder yet
+let step = 0;
+let timers = []; // the polls of this step
+
+// --- Small helpers ---------------------------------------------------------------------------
+
+function h(tag, props, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props || {})) {
+    if (value === undefined || value === null || value === false) continue;
+    if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else if (key === "class") node.className = value;
+    else if (key === "value" || key === "checked" || key === "disabled" || key === "hidden") node[key] = value;
+    else node.setAttribute(key, value === true ? "" : value);
+  }
+  node.append(...children.flat().filter((child) => child !== null && child !== undefined && child !== false));
+  return node;
+}
+
+const link = (href, text) => h("a", { href, target: "_blank", rel: "noopener" }, text);
+const note = (kind, ...children) => h("div", { class: `note ${kind}` }, ...children);
+const button = (text, onclick, props) => h("button", { type: "button", onclick, ...props }, text);
+
+function announce(text) {
+  document.getElementById("announce").textContent = text;
+}
+
+function memory(key, value) {
+  try {
+    if (value === undefined) return sessionStorage.getItem(key);
+    value === null ? sessionStorage.removeItem(key) : sessionStorage.setItem(key, value);
+  } catch { /* a browser without it only forgets the step on a reload */ }
+  return null;
+}
+
+// The token is taken out of the address bar, so a copied address or a screenshot does not hold it.
+const fromAddress = /token=([\w-]+)/.exec(location.hash);
+if (fromAddress) {
+  memory("token", fromAddress[1]);
+  history.replaceState(null, "", location.pathname);
+}
+const token = fromAddress ? fromAddress[1] : memory("token") || "";
+
+async function api(path, data) {
+  let response;
+  try {
+    response = await fetch("/api/" + path, {
+      method: data === undefined ? "GET" : "POST",
+      headers: { "X-Wizard-Token": token, ...(data === undefined ? {} : { "Content-Type": "application/json" }) },
+      body: data === undefined ? undefined : JSON.stringify(data),
+    });
+  } catch {
+    throw Object.assign(new Error("The wizard does not answer. Is it still running in the terminal?"), { fields: {} });
+  }
+  const answer = await response.json();
+  if (!response.ok) throw Object.assign(new Error(answer.error), { fields: answer.fields || {}, status: response.status });
+  return answer;
+}
+
+const ours = (path, data) => api(`devices/${device.id}${path ? "/" + path : ""}`, data);
+
+// Runs an action of a button: no second click meanwhile, and an error in `place`.
+function doing(place, action) {
+  return async (event) => {
+    const pressed = event.currentTarget;
+    pressed.disabled = true;
+    place.replaceChildren();
+    try {
+      await action();
+    } catch (error) {
+      place.replaceChildren(note("bad", h("p", {}, error.message), ...Object.values(error.fields || {})
+        .filter((text) => text !== error.message && text !== "exists").map((text) => h("p", {}, text))));
+      announce(error.message);
+    }
+    pressed.disabled = false;
+    if (typeof place.after_ === "function") place.after_();
+  };
+}
+
+// Calls the function every second until it returns true or the step is left.
+function every(action) {
+  const timer = { stopped: false };
+  const round = async () => {
+    if (timer.stopped) return;
+    let done = false;
+    try { done = await action(); } catch { /* the next round tries again */ }
+    if (!done && !timer.stopped) timer.id = setTimeout(round, 1000);
+  };
+  timers.push(timer);
+  round();
+}
+
+function copyable(text) {
+  const copy = button("Copy", async () => {
+    await navigator.clipboard.writeText(text);
+    copy.textContent = "Copied";
+    setTimeout(() => (copy.textContent = "Copy"), 1500);
+  });
+  return h("div", { class: "copy" }, h("code", {}, text), copy);
+}
+
+// A tag that says how something stands, and a box with the output of a job.
+function tag(kind, text) {
+  return h("span", { class: `tag ${kind}` }, text);
+}
+
+function setTag(node, kind, text) {
+  node.className = `tag ${kind}`;
+  node.textContent = text;
+}
+
+function logBox(label) {
+  return h("pre", { class: "log", tabindex: "0", "aria-label": label, hidden: true });
+}
+
+// Follows a job into a log box until it ends, then calls done(output).
+function follow(job, box, done, progress) {
+  let since = 0;
+  box.hidden = false;
+  box.textContent = "";
+  every(async () => {
+    const output = await api(`jobs/${job}?since=${since}`);
+    since = output.next;
+    if (output.lines.length) {
+      const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+      box.append(output.lines.join("\n") + "\n");
+      if (atEnd) box.scrollTop = box.scrollHeight;
+    }
+    if (progress) progress(output);
+    if (output.state === "running") return false;
+    await done(output);
+    return true;
+  });
+}
+
+// --- Forms -----------------------------------------------------------------------------------
+
+function field(name, label, input, hint) {
+  const id = `f-${name}`;
+  input.id = id;
+  input.name = name;
+  input.setAttribute("aria-describedby", `${id}-hint ${id}-error`);
+  return h("div", { class: "field" }, h("label", { for: id }, label), input,
+    hint && h("span", { class: "hint", id: `${id}-hint` }, hint), h("span", { class: "error", id: `${id}-error` }));
+}
+
+function checkbox(name, label, checked, hint, onchange) {
+  return h("label", { class: "check" }, h("input", { type: "checkbox", name, checked, onchange }),
+    h("span", {}, h("strong", {}, label), hint && h("span", { class: "hint" }, hint)));
+}
+
+const select = (options, value) => h("select", { value }, options.map(([key, text]) =>
+  h("option", { value: key, ...(String(key) === String(value) ? { selected: true } : {}) }, text)));
+
+const password = (saved, props) => h("input", {
+  type: "password", autocomplete: "new-password", placeholder: saved ? "Saved. Leave empty to keep it" : "", ...props });
+
+function form(submitText, onsubmit, ...children) {
+  const problem = h("div", {});
+  const main = h("button", { type: "submit", class: "main" }, submitText);
+  const node = h("form", { novalidate: true, onsubmit: async (event) => {
+    event.preventDefault();
+    main.disabled = true;
+    problem.replaceChildren();
+    for (const error of node.querySelectorAll(".error")) error.textContent = "";
+    for (const input of node.querySelectorAll("[aria-invalid]")) input.removeAttribute("aria-invalid");
+    try {
+      await onsubmit(node);
+    } catch (error) {
+      let first = null;
+      for (const [name, text] of Object.entries(error.fields || {})) {
+        const place = document.getElementById(`f-${name}-error`);
+        if (!place) continue;
+        place.textContent = text;
+        const input = document.getElementById(`f-${name}`);
+        input.setAttribute("aria-invalid", "true");
+        first = first || input;
+      }
+      problem.replaceChildren(note("bad", h("p", {}, error.message)));
+      announce(error.message);
+      if (first) first.focus();
+    }
+    main.disabled = false;
+  } }, ...children, problem, h("div", { class: "buttons" }, main));
+  return node;
+}
+
+const value = (node, name) => node.elements[name] ? node.elements[name].value : "";
+const ticked = (node, name) => Boolean(node.elements[name] && node.elements[name].checked);
+
+// --- Moving between the steps ----------------------------------------------------------------
+
+const toolsFound = () => status.tools.every((tool) => tool.found);
+
+function reachable(number) {
+  if (number === 0) return true;
+  if (!toolsFound()) return false;
+  if (number <= 2) return true;
+  if (!device) return false;
+  const done = device.done;
+  return [done.board, done.electrical, done.network, done.local || done.bundle || done.connected][number - 3];
+}
+
+function stepDone(number) {
+  const done = device ? device.done : {};
+  return [toolsFound(), device, done.board, done.electrical, done.network, done.local, done.connected][number];
+}
+
+function paintSteps() {
+  document.getElementById("steps").replaceChildren(...STEPS.map((name, number) => {
+    const state = stepDone(number);
+    const skipped = state === "skipped";
+    return h("li", { class: skipped ? "skipped" : state ? "done" : "", ...(number === step ? { "aria-current": "step" } : {}) },
+      h("button", { type: "button", disabled: !reachable(number), onclick: () => go(number) },
+        h("span", { class: "dot", "aria-hidden": "true" }, skipped ? "–" : state ? "✓" : number || "•"),
+        h("span", {}, name, (state || skipped) && h("span", { class: "hint" }, skipped ? "skipped" : "done"))));
+  }));
+  document.getElementById("device").textContent = device ? `${device.id}\n${device.folder}` : "";
+}
+
+function go(number, focus = true) {
+  for (const timer of timers) {
+    timer.stopped = true;
+    clearTimeout(timer.id);
+  }
+  timers = [];
+  step = reachable(number) ? number : 0;
+  memory("step", step);
+  memory("device", device ? device.id : null);
+  paintSteps();
+  page.replaceChildren(...PAGES[step]().filter(Boolean));
+  document.title = `${STEPS[step]} · FLEX+ device setup`;
+  scrollTo(0, 0);
+  if (focus) page.focus();
+}
+
+async function refresh() {
+  device = await ours();
+  paintSteps();
+}
+
+const title = (text, ...intro) => [h("h1", {}, text), ...intro.map((part) => h("p", { class: "soft" }, part))];
+const next = (text, props) => button(text, () => go(step + 1), { class: "main", ...props });
+
+// --- Start -----------------------------------------------------------------------------------
+
+function start() {
+  const missing = status.tools.filter((tool) => !tool.found);
+  const commands = [...new Set(missing.map((tool) => INSTALL[tool.name]))];
+  const again = async () => {
+    status = await api("status");
+    go(0);
+    announce(toolsFound() ? "Every program is there." : "Something is still missing.");
+  };
+  const problem = h("div", {});
+  return [
+    ...title("Set up a device for FLEX+", "From a board plugged in over USB to a meter that reports to FLEX+, in six steps. " +
+      "Everything happens on this computer, and you can stop and carry on later."),
+    h("section", {}, h("h2", {}, "Programs the wizard uses"),
+      h("ul", { class: "plain" }, status.tools.map((tool) => h("li", {}, tool.found ? tag("good", "Found") : tag("bad", "Missing"),
+        " ", h("code", {}, tool.name), tool.name === "esphome" && status.esphome ? ` ${status.esphome}` : ""))),
+      status.esphome_old && note("warn", h("p", {}, "This ESPHome is older than 2026.3, which the board needs. Update it first.")),
+      missing.length > 0 && note("bad", h("p", {}, "Install what is missing, in a terminal:"), commands.map(copyable)),
+      missing.length > 0 && h("div", { class: "buttons" }, button("Check again", doing(problem, again), { class: "main" })), problem),
+    status.devices.length > 0 && h("section", {}, h("h2", {}, "Carry on with a device"),
+      h("ul", { class: "plain" }, status.devices.map((known) => h("li", { class: "choice" },
+        h("span", {}, h("strong", {}, known.id), h("span", { class: "hint" }, progress(known.done))),
+        button("Carry on", async () => {
+          device = await api(`devices/${known.id}`);
+          go([2, 3, 4, 5, 6].find((number) => !stepDone(number)) || 6);
+        }, { disabled: !toolsFound(), "aria-label": `Carry on with ${known.id}` }))))),
+    h("div", { class: "buttons" }, button("Set up a new device", () => { device = board = null; go(1); },
+      { class: "main", disabled: !toolsFound() })),
+    h("p", { class: "soft" }, "Each device gets a folder in ", h("code", {}, status.workspace), ". It holds passwords and the device's private key, so keep it private."),
+  ];
+}
+
+function progress(done) {
+  if (done.connected) return "Connected to FLEX+";
+  if (done.bundle) return "Has its bundle, not connected yet";
+  if (done.local === true) return "Passed the local test";
+  if (done.network) return "Configured, not checked yet";
+  return "Not configured yet";
+}
+
+// --- 1 Device type ---------------------------------------------------------------------------
+
+function deviceType() {
+  return [
+    ...title("Which device is it?"),
+    h("section", { class: "choice" }, h("div", {}, h("h2", {}, "ESP32 with CT clamps (ESPHome)"),
+      h("p", { class: "soft" }, "A board with one to three current clamps, with or without a relay.")),
+    next(device ? "Continue" : "Choose", { "aria-label": "Choose the ESP32 with CT clamps" })),
+    h("section", { class: "choice" }, h("div", {}, h("h2", {}, "Shelly Pro 3EM"),
+      h("p", { class: "soft" }, "Not in the wizard yet. Its manual takes you through the same steps in the meter's own web page.")),
+    link(DOCS + "devices/shelly/pro-3em/README.md", "Open the manual")),
+  ];
+}
+
+// --- 2 Connect the board ---------------------------------------------------------------------
+
+function boardReview(read) {
+  return h("section", {}, h("div", { class: "head" }, h("h2", {}, "Your board"), read.supported
+    ? tag("good", "The right chip") : tag("bad", "Another chip")),
+  h("dl", {}, [["Port", read.port], ["Chip", read.chip], ["Features", read.features], ["MAC address", read.mac]]
+    .flatMap(([name, text]) => [h("dt", {}, name), h("dd", {}, text)])),
+  !read.supported && note("bad", h("p", {}, `The configuration is for an ESP32, and this is ${read.family ? `an ${read.family}` : "another chip"}. `,
+    "The wizard cannot set it up. Use another board, or follow ", link(MANUAL, "the manual"), " and change the board and the pins yourself.")));
+}
+
+function connectBoard() {
+  if (device) {
+    return [...title("Connect the board", "This device has its folder already. To set up another board, go back to Start."),
+      boardReview(device.board), h("dl", {}, h("dt", {}, "Device id"), h("dd", {}, device.id), h("dt", {}, "Folder"), h("dd", {}, device.folder)),
+      h("div", { class: "buttons" }, next("Continue"))];
+  }
+  const place = h("div", {});
+  const problem = h("div", {});
+  const ports = h("div", {});
+  let port = null;
+  const read = button("Read board", doing(problem, async () => {
+    announce("Reading the board");
+    read.textContent = "Reading…";
+    try {
+      board = await api("board", { port: port ? port.value : null });
+    } finally {
+      read.textContent = "Read board";
+    }
+    show();
+    announce("The board was read");
+  }), { class: "main" });
+
+  function show() {
+    if (!board) return;
+    place.replaceChildren(boardReview(board), board.supported ? form("Create the device", async (node) => {
+      device = await api("devices", { mac: board.mac, id: value(node, "id").trim() });
+      status = await api("status");
+      go(3);
+    }, h("section", {}, field("id", "Device id", h("input", { value: board.device_id, maxlength: 31, spellcheck: "false", autocomplete: "off" }),
+      "Up to 31 lowercase letters, digits and hyphens, and no other device may have it. The suggestion is unique for this board."),
+    h("p", { class: "soft" }, "You register the board in FLEX+ under exactly this id. It also names the board on your network and in Home Assistant."))) : "");
+  }
+  show();
+  api("ports").then((found) => {
+    if (found.ports.length > 1) {
+      port = select([["", "Find it for me"], ...found.ports.map((name) => [name, name])], "");
+      ports.replaceChildren(field("port", "Port", port, "This computer has several. Choose one if the wrong board is read."));
+    }
+  }).catch(() => {});
+  return [
+    ...title("Connect the board"),
+    h("section", {}, h("p", {}, "Plug the board in over USB and choose Read board. It is only read, and restarts afterwards."), ports,
+      h("div", { class: "buttons" }, read), problem,
+      h("details", {}, h("summary", {}, "The board is not found"), h("p", {}, "Try another USB cable, since some only charge. ",
+        "Then install the driver for the board's USB chip, CP210x or CH340. Close any other program that uses the port."))),
+    place,
+  ];
+}
+
+// --- 3 Electrical data -----------------------------------------------------------------------
+
+function electricalData() {
+  const clamps = h("div", {});
+  const count = select([[1, "1"], [2, "2"], [3, "3"]], device.clamps.length);
+  const current = [0, 1, 2].map((n) => device.clamps[n] || { pin: null, name: "" });
+  for (const clamp of current) {
+    if (clamp.pin === null) clamp.pin = status.clamp_pins.find((pin) => !current.some((other) => other.pin === pin));
+  }
+  const inputs = current.map((clamp, n) => ({
+    pin: select(status.clamp_pins.map((pin) => [pin, `GPIO${pin}`]), clamp.pin),
+    name: h("input", { value: clamp.name, maxlength: 40, autocomplete: "off", placeholder: `L${n + 1}` }),
+  }));
+  const showClamps = () => clamps.replaceChildren(...inputs.slice(0, Number(count.value)).map((input, n) =>
+    h("fieldset", {}, h("legend", {}, `Clamp ${n + 1}, shown in FLEX+ as L${n + 1}`), h("div", { class: "row" },
+      field(`pin${n + 1}`, "Pin", input.pin), field(`name${n + 1}`, "Circuit (optional)", input.name, "For example Kitchen")))));
+  count.addEventListener("change", showClamps);
+  showClamps();
+
+  const relayPin = select(status.relay_pins.map((pin) => [pin, `GPIO${pin}`]), device.relay.pin);
+  const relay = h("div", { hidden: !device.relay.on },
+    field("relay_pin", "Pin of the relay", relayPin, "Only pins that are safe for a relay are listed."),
+    checkbox("inverted", "Active low", device.relay.inverted, "For a relay board that switches on when its input is low. After a start the relay has to be off."),
+    h("p", { class: "soft" }, "Relay off is normal operation, so wire the contactor so that the load runs while the relay is off. See ",
+      link(MANUAL + "#wire-the-relay", "Wire the relay"), "."));
+  return [
+    ...title("Electrical data"),
+    form("Save and continue", async (node) => {
+      device = await ours("electrical", {
+        voltage: Number(value(node, "voltage") || NaN),
+        clamps: inputs.slice(0, Number(count.value)).map((input) => ({ pin: Number(input.pin.value), name: input.name.value })),
+        relay: { on: ticked(node, "relay"), pin: Number(relayPin.value), inverted: ticked(node, "inverted") },
+      });
+      go(4);
+    },
+    h("section", {}, field("voltage", "Mains voltage (V)", h("input", { type: "number", value: device.voltage, min: 50, max: 500, step: 1 }),
+      "230 in most of Europe. A clamp measures current only: the power is that current times this voltage."),
+    field("clamps", "Number of clamps", count)), clamps,
+    note("", h("p", {}, "FLEX+ shows the clamps as L1 to L3 for now. The circuit names are for the board's log and Home Assistant. ",
+      "The readings depend on your clamps: see ", link(MANUAL + "#calibrate-the-clamps", "Calibrate the clamps"), ".")),
+    h("section", {}, h("h2", {}, "Relay"), checkbox("relay", "The board has a relay that FLEX+ may switch", device.relay.on,
+      "The board then is a meter with one switch.", (event) => (relay.hidden = !event.target.checked)), relay)),
+  ];
+}
+
+// --- 4 Network and passwords -----------------------------------------------------------------
+
+function networkData() {
+  const saved = (name) => device.saved.includes(name);
+  // A box that shows the part under it while it is ticked, or while it is not.
+  function option(name, label, hint, shown, ...parts) {
+    const part = h("div", { hidden: device[name] !== shown }, ...parts);
+    return [checkbox(name, label, device[name], hint, (event) => (part.hidden = event.target.checked !== shown)), part];
+  }
+  const key = h("input", { autocomplete: "off", spellcheck: "false", placeholder: saved("api_encryption_key") ? "Saved. Leave empty to keep it" : "" });
+  const problem = h("div", {});
+  return [
+    ...title("Network and passwords", "They are stored in the device's folder on this computer and built into the board's firmware. The page never shows a saved password again."),
+    form("Save and continue", async (node) => {
+      const data = {};
+      for (const name of ["wifi_ssid", "wifi_password", "wifi2_ssid", "wifi2_password", "ap_password", "api_key", "ota_password"]) data[name] = value(node, name);
+      for (const name of ["wifi2", "api", "ota", "hotspot_same", "ota_same"]) data[name] = ticked(node, name);
+      device = await ours("network", data);
+      go(5);
+    },
+    h("section", {}, h("h2", {}, "Wi-Fi"),
+      field("wifi_ssid", "Network name", h("input", { value: device.wifi_ssid, autocomplete: "off", spellcheck: "false" }), "The ESP32 uses 2.4 GHz networks only."),
+      field("wifi_password", "Password", password(saved("wifi_password"))),
+      ...option("wifi2", "A second network", "The board joins the one it receives best.", true,
+        field("wifi2_ssid", "Second network name", h("input", { value: device.wifi2_ssid, autocomplete: "off", spellcheck: "false" })),
+        field("wifi2_password", "Second network password", password(saved("wifi2_password"))))),
+    h("section", {}, h("h2", {}, "Hotspot"), h("p", { class: "soft" }, "When the board cannot reach its Wi-Fi it opens a hotspot of its own, with a page to pick another network."),
+      ...option("hotspot_same", "Use the Wi-Fi password for the hotspot", null, false,
+        field("ap_password", "Hotspot password", password(saved("ap_password")), "At least 8 characters"))),
+    h("section", {}, h("h2", {}, "Optional"), h("p", { class: "soft" }, "FLEX+ uses neither of these."),
+      ...option("api", "Home Assistant", "And the board's log over Wi-Fi.", true,
+        field("api_key", "Encryption key", key, "Home Assistant asks for this key when you add the board. You find it later in secrets.yaml."),
+        h("div", { class: "buttons" }, button("Generate key", doing(problem, async () => { key.value = (await api("api-key", {})).key; }))), problem),
+      ...option("ota", "Updates over Wi-Fi", "New firmware without the USB cable.", true,
+        ...option("ota_same", "Use the Wi-Fi password for updates", null, false,
+          field("ota_password", "Update password", password(saved("ota_password"))))))),
+  ];
+}
+
+// --- 5 Check ---------------------------------------------------------------------------------
+
+// The port the board is on, with a choice when it moved or there are several.
+function portChoice(changed) {
+  const place = h("div", {});
+  api("ports").then(({ ports }) => {
+    if (ports.length < 2 && ports.includes(device.port)) return;
+    const options = ports.map((name) => [name, name]);
+    if (!ports.includes(device.port)) options.unshift([device.port, `${device.port} (not there now)`]);
+    const choice = select(options, device.port);
+    const problem = h("div", {});
+    choice.addEventListener("change", async () => {
+      try {
+        device = await ours("port", { port: choice.value });
+        problem.replaceChildren();
+        if (changed) changed();
+      } catch (error) { problem.replaceChildren(note("bad", h("p", {}, error.message))); }
+    });
+    place.replaceChildren(field("port", "Port of the board", choice), problem);
+  }).catch(() => {});
+  return place;
+}
+
+function check() {
+  const parts = {};
+  const section = (name, heading, ...children) => {
+    parts[name] = { tag: tag("", ""), problem: h("div", {}) };
+    parts[name].problem.after_ = () => paint();
+    return h("section", {}, h("div", { class: "head" }, h("h2", {}, heading), parts[name].tag), ...children, parts[name].problem);
+  };
+  let running = null; // the name of the part whose job runs
+  let runningStep = "";
+  let test = device.test;
+
+  // 5.1 and 5.3: jobs on the board's configuration
+  const configLog = logBox("Output of the configuration check");
+  const flashLog = logBox("Build log");
+  const boardLog = logBox("Log of the board");
+  const boxes = { config: configLog, flash: flashLog, log: boardLog };
+  let job = null;
+
+  function begin(name, id) {
+    running = name;
+    job = id;
+    paint();
+    follow(id, boxes[name], async (output) => {
+      running = job = null;
+      await refresh();
+      if (output.state === "failed") parts[name === "log" ? "flash" : name].problem.replaceChildren(note("bad", h("p", {}, {
+        config: "ESPHome does not accept the configuration. The output says what is wrong.",
+        flash: output.step.startsWith("Build") ? "The build failed. The end of the log says why. The first build needs the internet."
+          : "The board was not flashed. Check the cable, and that no other program uses the port.",
+        log: "The log stopped. Check the cable, and that no other program uses the port.",
+      }[name])));
+      announce({ ok: "Done", failed: "Failed", stopped: "Stopped" }[output.state]);
+      paint();
+    }, (output) => { runningStep = output.step; paint(); });
+  }
+  const act = (name, path) => doing({ replaceChildren: (...nodes) => parts[name === "log" ? "flash" : name].problem.replaceChildren(...nodes), after_: () => paint() },
+    async () => begin(name, (await ours(path, {})).job));
+
+  const configButton = button("Check the configuration", act("config", "config"), { class: "main" });
+  const flashButton = button("Flash the board", act("flash", "flash"), { class: "main" });
+  const flashWhy = h("p", { class: "why" }, "Start the broker first: its address is built into the firmware.");
+  const logButton = button("Show the board's log", act("log", "log"));
+  const stopButton = button("Stop", async () => { if (job) await api(`jobs/${job}/stop`, {}); });
+
+  // 5.2 the broker
+  const address = h("input", { value: device.address, spellcheck: "false", autocomplete: "off" });
+  const brokerForm = form("Start the broker", async () => {
+    device = await ours("broker-start", { address: address.value.trim() });
+    test = device.test;
+    paint();
+    paintSteps();
+    listen();
+  }, field("address", "Address of this computer", address, "Found on this computer. The board connects to it, so both have to be on the same network."));
+  const brokerStop = button("Stop the broker", async () => { device = await ours("broker-stop", {}); test = device.test; paint(); });
+
+  // 5.4 the messages
+  const rows = h("tbody", {});
+  const messages = h("div", { class: "messages", tabindex: "0", "aria-label": "Messages" }, h("table", {},
+    h("thead", {}, h("tr", {}, h("th", { scope: "col", class: "time" }, "Time"), h("th", { scope: "col", class: "topic" }, "Topic"), h("th", { scope: "col" }, "Message"))), rows));
+  let listening = false;
+  function listen() {
+    if (listening) return;
+    listening = true;
+    let since = 0;
+    rows.replaceChildren();
+    every(async () => {
+      const output = await ours(`messages?since=${since}`);
+      if (output.next < since) rows.replaceChildren();
+      since = output.next;
+      const atEnd = messages.scrollHeight - messages.scrollTop - messages.clientHeight < 40;
+      rows.append(...output.messages.map((message) => h("tr", { class: message.problems.length ? "wrong" : message.from === "wizard" ? "sent" : "" },
+        h("td", {}, message.time), h("td", { class: "mono" }, message.topic, message.from === "wizard" && h("span", { class: "hint" }, "sent by the wizard")),
+        h("td", { class: "mono" }, message.payload, message.problems.map((text) => h("span", { class: "error" }, text))))));
+      if (atEnd) messages.scrollTop = messages.scrollHeight;
+      const passed = test && test.passed;
+      test = output.test;
+      if (test && test.passed && !passed) { await refresh(); announce("The local test passed"); }
+      paint();
+      listening = Boolean(test && test.running);
+      return !listening;
+    });
+  }
+
+  // 5.5 FLEX+'s part
+  const live = h("div", { class: "live", hidden: true });
+  const list = h("ul", { class: "plain" });
+  const ask = (name) => doing(parts.play.problem, async () => { test = await ours("command", { name }); paint(); });
+  const intro = [
+    ...title("Check", "The board first talks to a broker on this computer, where the wizard plays FLEX+'s part. No FLEX+ account is needed yet."),
+    device.connection === "flexplus" && note("warn", h("p", {}, "This board is set for FLEX+. Checking or flashing here sets it back to the broker on this computer. Connect it again in step 6 afterwards.")),
+  ];
+  const sections = [
+    section("config", "1. Check the configuration", h("div", { class: "buttons" }, configButton), configLog),
+    section("broker", "2. Start the local broker", brokerForm, h("div", { class: "buttons" }, brokerStop),
+      h("p", { class: "soft" }, "It has no password, so use it on a network you trust. If the computer asks whether mosquitto may accept connections, allow it.")),
+    section("flash", "3. Flash the board", portChoice(() => paint()), h("p", { class: "soft" }, "The first build takes several minutes."),
+      h("div", { class: "buttons" }, flashButton, logButton, stopButton), flashWhy, flashLog, boardLog),
+    section("messages", "4. What the board says", h("p", { class: "soft" }, "Every message on the broker shows up here, checked against the basics of the profile."), messages),
+    section("play", "5. Play FLEX+'s part", h("ul", { class: "plain" }, list), h("div", { class: "buttons" })),
+  ];
+  const playButtons = sections[4].querySelector(".buttons");
+  const relayWarning = note("warn", h("p", {}, "These really switch the relay. Disconnect the contactor, or use a load that may go off."));
+  const relayReason = h("p", { class: "why" }, "This board has no relay. You can add one in step 3.");
+  const relayButtons = h("div", { class: "buttons" });
+  playButtons.after(live, h("h2", {}, "The relay"), device.relay.on ? relayWarning : relayReason, relayButtons);
+  const asks = {
+    interval: button("Send interval", ask("interval"), { class: "main" }), live: button("Ask for the live view", ask("live"), { class: "main" }),
+    rules: button("Send rules", ask("rules")), reduce: button("Reduce for 60 s", ask("reduce")), release: button("Release", ask("release")),
+  };
+  playButtons.append(asks.interval, asks.live);
+  relayButtons.append(asks.rules, asks.reduce, asks.release);
+  const relayList = h("ul", { class: "plain" });
+  relayButtons.after(relayList);
+
+  const item = (ok, text) => h("li", {}, tag(ok ? "good" : "", ok ? "✓" : "…"), " ", text);
+  const REASONS = {
+    rules: "stored by the board", reduce: "accepted, until 60 seconds from then", release: "done",
+    min_gap: "min_gap: the rules ask for 5 minutes between two reductions", no_heartbeat: "no_heartbeat: the board heard no heartbeat lately",
+    time_not_synced: "time_not_synced: the board's clock is not set yet. It needs a time server, so a network with internet",
+    no_rules: "no_rules: send the rules first", rules_above_ceiling: "rules_above_ceiling: was the board flashed after the relay was added?",
+  };
+  const answerOf = (name) => test && name in test.answers ? (test.answers[name] ? REASONS[test.answers[name]] || test.answers[name] : "no answer yet") : null;
+
+  const forward = button("Continue", async () => {
+    if (!device.done.local) device = await ours("skip", {});
+    go(6);
+  }, { class: "main" });
+  const forwardWhy = h("p", { class: "why" });
+
+  function paint() {
+    const done = device.done;
+    const busy = Boolean(running && running !== "log");
+    const on = Boolean(test && test.running);
+    const result = (name, ok, waiting) => setTag(parts[name].tag, ok === true ? "good" : ok === false ? "bad" : "", ok === true ? "Done" : ok === false ? "Failed" : waiting);
+    if (running === "config") setTag(parts.config.tag, "busy", "Checking…");
+    else result("config", done.config, "Not checked yet");
+    if (busy && running === "flash") setTag(parts.flash.tag, "busy", `${runningStep || "Starting"}…`);
+    else result("flash", done.flash, "Not flashed yet");
+    setTag(parts.broker.tag, on ? "good" : "", on ? "Running" : "Not running");
+    if (!on) setTag(parts.messages.tag, "", "Needs the broker");
+    else if (!test.heard) setTag(parts.messages.tag, "busy", "Waiting for the board…");
+    else setTag(parts.messages.tag, test.problems ? "bad" : "good", test.problems ? `${test.problems} with a problem` : "All in order");
+    setTag(parts.play.tag, done.local === true ? "good" : "", done.local === true ? "Passed" : "Not passed yet");
+
+    configButton.disabled = busy;
+    flashButton.disabled = busy || !on;
+    flashWhy.hidden = on;
+    logButton.disabled = busy || running === "log" || !done.flash;
+    stopButton.hidden = !running;
+    brokerForm.hidden = on;
+    brokerStop.parentNode.hidden = !on;
+    for (const [name, node] of Object.entries(asks)) {
+      const relay = !["interval", "live"].includes(name);
+      node.disabled = !on || !test.heard || (relay && !device.relay.on) || (["reduce", "release"].includes(name) && test.answers.rules !== "rules");
+    }
+    if (test) {
+      list.replaceChildren(
+        item(test.interval, "The board confirms the interval" + (!test.interval && answerOf("interval") ? `: ${answerOf("interval")}` : "")),
+        item(test.reports >= 2 && test.power, `Two reports, the second with power (${Math.min(test.reports, 2)} of 2). They come on the whole minute`),
+        item(test.live, "The live view"));
+      live.hidden = !test.live;
+      if (test.live) {
+        const box = (name, watts, amps) => h("div", {}, name, h("strong", {}, `${watts} W`), amps === undefined ? "" : `${amps} A`);
+        live.replaceChildren(box("Total", test.live.power_w), ...device.clamps.map((clamp, n) =>
+          test.live[`power_w_l${n + 1}`] === undefined ? h("div", {}, clamp.name || `L${n + 1}`, h("strong", {}, "No reading"))
+            : box(clamp.name ? `${clamp.name} (L${n + 1})` : `L${n + 1}`, test.live[`power_w_l${n + 1}`], test.live[`current_a_l${n + 1}`])));
+      }
+      relayList.replaceChildren(...(device.relay.on ? [["rules", "Rules"], ["reduce", "Reduce"], ["release", "Release"]].filter(([name]) => answerOf(name))
+        .map(([name, text]) => h("li", {}, `${text}: ${answerOf(name)}`)).concat(answerOf("rules") ? h("li", {}, tag(test.reduced ? "busy" : "", test.reduced ? "The relay is on (reduced)" : "The relay is off")) : []) : []));
+    }
+    forward.textContent = done.local ? "Continue" : "Continue anyway";
+    forward.disabled = busy;
+    forwardWhy.textContent = done.local === true ? "The board does what FLEX+ expects of it." : "The test is not passed yet. A mistake is easier to find here than at FLEX+.";
+  }
+  paint();
+  if (test && test.running) listen();
+  if (device.job) {
+    api(`jobs/${device.job}`).then((output) => {
+      const name = { "Check the configuration": "config", "Flash the board": "flash", "The board's log": "log" }[output.name];
+      if (name && output.state === "running") begin(name, device.job);
+    }).catch(() => {});
+  }
+  return [...intro, ...sections, h("div", { class: "buttons" }, forward), forwardWhy];
+}
+
+// --- 6 Connect to FLEX+ ----------------------------------------------------------------------
+
+function connectFlexplus() {
+  const done = device.done;
+  const again = async () => { await refresh(); go(6, false); };
+
+  // The key and the request
+  const keyProblem = h("div", {});
+  const makeKey = (fresh) => async () => {
+    try {
+      device = await ours("key", { again: fresh });
+    } catch (error) {
+      if (error.fields.key !== "exists" || !confirm(`${error.message} Make another key and lose it?`)) throw error;
+      device = await ours("key", { again: true });
+    }
+    go(6, false);
+    announce("The signing request is ready");
+  };
+  const request = () => {
+    const box = h("textarea", { readonly: true, "aria-label": "Signing request", spellcheck: "false" }, device.csr);
+    const copy = button("Copy the request", async () => { await navigator.clipboard.writeText(device.csr); copy.textContent = "Copied"; }, { class: "main" });
+    return [box, h("div", { class: "buttons" }, copy, button("Download device.csr", () => {
+      const url = URL.createObjectURL(new Blob([device.csr], { type: "application/pkcs10" }));
+      h("a", { href: url, download: "device.csr" }).click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }), button("Make another key", doing(keyProblem, async () => {
+      if (confirm("A certificate issued for the old key stops working with the new one. Make another key?")) await makeKey(true)();
+    })))];
+  };
+  const keySection = h("section", {}, h("div", { class: "head" }, h("h2", {}, "1. Make the key and register the board"),
+    device.csr ? tag("good", "Key made") : done.bundle ? tag("good", "Key from FLEX+") : tag("", "Not made yet")),
+  h("p", {}, done.bundle && !device.csr ? "FLEX+ generated the private key, and it is in the device's folder now. You need nothing else here."
+    : "The private key is made on this computer and stays here. FLEX+ gets a signing request only."),
+  device.csr ? request() : h("div", { class: "buttons" }, button("Make the key and the request", doing(keyProblem, makeKey(false)), { class: done.bundle ? "" : "main" })), keyProblem,
+  h("p", {}, "In FLEX+, open the asset and choose ", h("strong", {}, "Add sensor"), ". Enter:"),
+  h("dl", {}, [["Sensor kind", "FLEX+ MQTT device"], ["Device id", device.id], ["Display name", "The name people see in FLEX+"], ["Reporting interval", "Five minutes, unless you need another"],
+    ["Device key", "Certificate signing request, with the request above"]].flatMap(([name, text]) => [h("dt", {}, name), h("dd", {}, text)])),
+  h("p", {}, "Then download every file before you close the dialog. FLEX+ raises an alarm when a registered device stays silent, so do this on the day you install. ", link(DOCS + "docs/register-in-flexplus.md", "Register in FLEX+"), " has the details."),
+  h("details", {}, h("summary", {}, "FLEX+ generated the key"), h("p", {}, "If you chose Generate a key in FLEX+, you need no request from here. Add private-key.pem below with the other files. ",
+    "FLEX+ shows that key once, so download it before you close the dialog.")));
+
+  // The bundle
+  const bundleProblem = h("div", {});
+  const send = async (files) => {
+    bundleProblem.replaceChildren();
+    try {
+      device = await ours("bundle", { files });
+      go(6, false);
+      announce("The bundle is right");
+    } catch (error) {
+      bundleProblem.replaceChildren(note("bad", h("p", {}, error.message)));
+      announce(error.message);
+    }
+  };
+  const read = (file) => new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve({ name: file.name, data: reader.result.slice(reader.result.indexOf(",") + 1) });
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+  const take = async (list) => {
+    const files = [...list];
+    if (!files.length) return;
+    if (files.reduce((sum, file) => sum + file.size, 0) > 2 * 1024 * 1024) {
+      bundleProblem.replaceChildren(note("bad", h("p", {}, "These files are far too large to be FLEX+'s bundle.")));
+      return;
+    }
+    await send(await Promise.all(files.map(read)));
+  };
+  const picker = h("input", { type: "file", multiple: true, id: "files", onchange: () => take(picker.files) });
+  const drop = h("div", { class: "drop",
+    ondragover: (event) => { event.preventDefault(); drop.classList.add("over"); },
+    ondragleave: () => drop.classList.remove("over"),
+    ondrop: (event) => { event.preventDefault(); drop.classList.remove("over"); take(event.dataTransfer.files); },
+  }, h("label", { for: "files" }, "Drop the ZIP or the files here, or choose them"), picker,
+  h("span", { class: "hint" }, "certificate.pem, AmazonRootCA1.pem and thing.json, and private-key.pem if FLEX+ generated the key. Choose them all at once."));
+  const demoButton = (text, kind) => button(text, async () => send((await ours("demo-bundle", { kind })).files));
+  const bundleSection = h("section", {}, h("div", { class: "head" }, h("h2", {}, "2. Add the bundle"), done.bundle ? tag("good", "Checked and stored") : tag("", "Not added yet")),
+    device.identity && h("dl", {}, [["Device id", device.identity.thing_name], ["Endpoint", device.identity.endpoint], ["Environment", device.identity.environment],
+      ["Certificate id", device.identity.certificate_id]].filter(([, text]) => text).flatMap(([name, text]) => [h("dt", {}, name), h("dd", {}, text)])),
+    drop, status.demo && h("div", { class: "buttons" }, demoButton("Demo: a right bundle", "good"), demoButton("Demo: for another device", "name"), demoButton("Demo: for another key", "key")),
+    bundleProblem);
+
+  // The try
+  const tryProblem = h("div", {});
+  const tryLog = logBox("Output of the try");
+  const tryTag = done.tried ? tag("good", "Works") : done.tried === false ? tag("bad", "Failed") : tag("", "Not tried yet");
+  const result = device.try;
+  const tryButton = button("Try it from this computer", doing(tryProblem, async () => {
+    setTag(tryTag, "busy", "Connecting…");
+    const { job } = await ours("try", {});
+    await new Promise((resolve) => follow(job, tryLog, resolve));
+    await again();
+    announce(device.try ? device.try.message : "");
+  }), { class: done.tried ? "" : "main", disabled: !done.bundle });
+  const trySection = h("section", {}, h("div", { class: "head" }, h("h2", {}, "3. Try it from this computer"), tryTag),
+    h("p", { class: "soft" }, "Connects once with the bundle, for a few seconds. If the board is connected to FLEX+ already, the broker cuts it off for that moment."),
+    h("div", { class: "buttons" }, tryButton), tryProblem, result && note(result.ok ? "good" : "bad", h("p", {}, result.message)), tryLog);
+
+  // The board
+  const connectProblem = h("div", {});
+  const connectLog = logBox("Build log and log of the board");
+  const connectTag = done.connected ? tag("good", "Connected") : tag("", "Not connected yet");
+  const waiting = h("p", { class: "why" });
+  let job = null;
+  const stop = button("Stop", () => job && api(`jobs/${job}/stop`, {}), { hidden: true });
+  const followConnect = (id) => {
+    job = id;
+    stop.hidden = false;
+    connectButton.disabled = tryButton.disabled = true;
+    let logSince = 0;
+    follow(id, connectLog, async (output) => {
+      stop.hidden = true;
+      await refresh();
+      if (output.state === "ok") {
+        go(6, false);
+        announce("The board is connected to FLEX+");
+        return;
+      }
+      connectButton.disabled = tryButton.disabled = false;
+      waiting.textContent = "";
+      setTag(connectTag, output.state === "failed" ? "bad" : "", output.state === "failed" ? "Failed" : "Stopped");
+      if (output.state === "failed") connectProblem.replaceChildren(note("bad", h("p", {}, `This failed: ${output.step}. The end of the log says why.`)));
+    }, (output) => {
+      if (output.state === "running") setTag(connectTag, "busy", `${output.step || "Starting"}…`);
+      if (output.step.startsWith("Read")) {
+        logSince = logSince || Date.now();
+        waiting.textContent = Date.now() - logSince < 90000 ? "Waiting for the board to tell FLEX+ how it started. This takes up to a minute."
+          : "The board has not reached FLEX+ yet. Lines with [mqtt] or [wifi] in the log say why. Does step 3 here work? Does the board's network allow port 8883?";
+      }
+    });
+  };
+  const connectButton = button("Connect the board", doing(connectProblem, async () => followConnect((await ours("connect", {})).job)),
+    { class: done.connected ? "" : "main", disabled: !done.bundle });
+  connectProblem.after_ = () => { if (!stop.hidden) connectButton.disabled = true; };
+  const connectSection = h("section", {}, h("div", { class: "head" }, h("h2", {}, "4. Connect the board"), connectTag),
+    h("p", { class: "soft" }, "Builds the identity into the firmware, flashes the board over USB and follows its log until it has told FLEX+ that it started."),
+    portChoice(), h("div", { class: "buttons" }, connectButton, stop), waiting, connectProblem, connectLog);
+  if (device.job) {
+    api(`jobs/${device.job}`).then((output) => { if (output.state === "running" && output.name.startsWith("Connect")) followConnect(device.job); }).catch(() => {});
+  }
+
+  return [
+    ...title("Connect to FLEX+", "You register the board in FLEX+, and FLEX+ gives you its certificate."),
+    keySection, bundleSection, trySection, connectSection, done.connected && finished(),
+  ];
+}
+
+function finished() {
+  return h("section", {}, h("h2", {}, "Done: check it in FLEX+"),
+    h("ol", {},
+      h("li", {}, "On the asset, under Sensors, ", h("strong", {}, "Last seen"), " shows a time."),
+      h("li", {}, "If the board took the 60-second interval of step 5, it still holds it. Open the sensor's settings and choose ", h("strong", {}, "Send interval again"), "."),
+      h("li", {}, "The first report comes at the next multiple of the interval, and has no power yet. ", h("strong", {}, "Status"), " turns Online."),
+      h("li", {}, "Choose ", h("strong", {}, "Live"), " with a load through a clamp, and see its power."),
+      device.relay.on && h("li", {}, "Link the relay: under Actuators choose ", h("strong", {}, "Add actuator"), ", with this device id and switch id 0. See ", link(DOCS + "docs/register-in-flexplus.md#link-a-switch-as-an-actuator", "Link a switch as an actuator"), ".")),
+    h("p", {}, link(DOCS + "docs/check-it-works.md", "Check it works"), " has the rest, and what each failure looks like."),
+    note("warn", h("p", {}, "Keep ", h("code", {}, device.folder), " private. It holds the passwords and the private key, also in its build folder. Keep it off shared drives and out of every repository.")),
+    h("div", { class: "buttons" }, button("Back to Start", async () => { status = await api("status"); device = null; go(0); }, { class: "main" })));
+}
+
+// --------------------------------------------------------------------------------------------
+
+const PAGES = [start, deviceType, connectBoard, electricalData, networkData, check, connectFlexplus];
+
+(async () => {
+  try {
+    status = await api("status");
+    document.getElementById("demo").hidden = !status.demo;
+    const known = memory("device");
+    const last = Number(memory("step") || 0);
+    if (known && status.devices.some((item) => item.id === known)) device = await api(`devices/${known}`);
+    go(last, false);
+  } catch (error) {
+    page.replaceChildren(h("h1", {}, "The wizard cannot be used here"), note("bad", h("p", {}, error.message)));
+  }
+})();
