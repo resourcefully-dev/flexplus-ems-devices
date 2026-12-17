@@ -1,5 +1,5 @@
-# The FLEX+ MQTT profile, version 1, as a meter without a switch. The logic is in
-# flexplus_profile.h; this package wires it to the clock, the MQTT client and the schedule.
+# The FLEX+ MQTT profile, version 1, as a meter. The logic is in flexplus_profile.h; this package
+# wires it to the clock, the MQTT client and the schedule, and switch.yaml adds a relay.
 # It expects the substitution thing_name, and one of the connect-*.yaml packages for the broker.
 
 esphome:

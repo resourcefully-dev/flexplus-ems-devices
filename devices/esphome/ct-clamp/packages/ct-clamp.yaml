@@ -1,6 +1,10 @@
 # One CT clamp (an SCT-013 or alike, on a burden resistor and a mid-point bias, into an ADC pin).
 # Include it once per clamp with the vars phase ("1", "2" or "3") and adc_pin, as in
-# flexplus-ct.yaml. It expects the substitution mains_voltage.
+# flexplus-ct.yaml. The var circuit is optional: the name of what the clamp measures, for the
+# board's log and Home Assistant only. It expects the substitution mains_voltage.
+
+defaults:
+  circuit: "L${phase}"
 
 sensor:
   # The raw ADC. ct_clamp samples it itself, so it needs no schedule of its own.
@@ -14,7 +18,7 @@ sensor:
   - platform: ct_clamp
     sensor: adc_ct_${phase}
     id: current_${phase}
-    name: "L${phase} current"
+    name: "${circuit} current"
     unit_of_measurement: A
     device_class: current
     state_class: measurement
@@ -39,7 +43,7 @@ sensor:
 
   # The power FLEX+ gets for this clamp, for the board's own log. It is not sent anywhere else.
   - platform: template
-    name: "L${phase} power"
+    name: "${circuit} power"
     unit_of_measurement: W
     device_class: power
     state_class: measurement

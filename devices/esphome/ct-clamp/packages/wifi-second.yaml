@@ -1,0 +1,8 @@
+# OPTIONAL: a second Wi-Fi network, next to the one in board.yaml. The board joins the one it
+# receives best, and moves to the other when that one goes away. It expects wifi2_ssid and
+# wifi2_password in secrets.yaml.
+
+wifi:
+  networks:
+    - ssid: !secret wifi2_ssid
+      password: !secret wifi2_password

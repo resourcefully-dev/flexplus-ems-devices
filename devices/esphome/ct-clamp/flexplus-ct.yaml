@@ -1,5 +1,7 @@
-# An ESP32 with one to three CT clamps, reporting to FLEX+ as a meter without a switch.
-# The manual is README.md in this folder. The lines to change are marked "EDIT".
+# An ESP32 with one to three CT clamps, reporting to FLEX+ as a meter, with or without one relay
+# that FLEX+ may switch.
+# The manual is README.md in this folder. The lines to change are marked "EDIT", and the ones
+# you can do without "OPTIONAL": put a # in front of such a line to leave it out.
 
 substitutions:
   # EDIT: the device id. Any name you like, as long as no other device has it: up to 31
@@ -12,47 +14,9 @@ substitutions:
   # power is that current times this voltage.
   mains_voltage: "230"
 
-esphome:
-  # Both come from the device id, so two boards never share a name on the network or in Home
-  # Assistant.
-  name: ${thing_name}
-  friendly_name: FLEX+ ${thing_name}
-
-esp32:
-  board: esp32dev
-  framework:
-    # ESP-IDF is the framework that does mutual TLS with a client certificate.
-    type: esp-idf
-
-logger:
-  level: INFO
-
-wifi:
-  ssid: !secret wifi_ssid
-  password: !secret wifi_password
-  # When the network above cannot be reached, the board opens a hotspot of its own with a page
-  # to pick another one.
-  ap:
-    ssid: ${thing_name}
-    password: !secret ap_password
-
-captive_portal:
-
-# OPTIONAL: Home Assistant, and the board's log over Wi-Fi. FLEX+ does not use it. Without it,
-# delete this block; secrets.yaml then needs no api_encryption_key.
-api:
-  encryption:
-    key: !secret api_encryption_key
-  # Nothing in Home Assistant has to connect for the board to keep running.
-  reboot_timeout: 0s
-
-# OPTIONAL: new firmware over Wi-Fi. FLEX+ does not use it. Without it, delete this block and
-# always flash over USB; secrets.yaml then needs no ota_password.
-ota:
-  - platform: esphome
-    password: !secret ota_password
-
 packages:
+  # The board, its Wi-Fi network and its hotspot.
+  board: !include packages/board.yaml
   # The FLEX+ MQTT profile: the clock, the commands, the reports and the live view.
   profile: !include packages/flexplus-profile.yaml
 
@@ -61,9 +25,18 @@ packages:
   connection: !include packages/connect-local.yaml
   # connection: !include packages/connect-flexplus.yaml
 
+  # OPTIONAL: a second Wi-Fi network. It needs wifi2_ssid and wifi2_password in secrets.yaml.
+  # wifi_second: !include packages/wifi-second.yaml
+  # OPTIONAL: Home Assistant, and the log over Wi-Fi. It needs api_encryption_key.
+  api: !include packages/api.yaml
+  # OPTIONAL: new firmware over Wi-Fi. It needs ota_password.
+  ota: !include packages/ota.yaml
+
   # EDIT: one entry per clamp, at most three. FLEX+ shows clamp "phase: 1" as L1, "phase: 2" as
   # L2 and "phase: 3" as L3, and their sum as the total. adc_pin is the ESP32 pin the clamp's
   # circuit is on; use the ADC1 pins (GPIO32 to GPIO39), since ADC2 does not work with Wi-Fi on.
+  # OPTIONAL: a line such as   circuit: "Kitchen"   under vars names the clamp in the board's log
+  # and in Home Assistant, where it is otherwise called L1, L2 or L3 too.
   clamp_1: !include
     file: packages/ct-clamp.yaml
     vars:
@@ -79,3 +52,12 @@ packages:
   #   vars:
   #     phase: "3"
   #     adc_pin: GPIO35
+
+  # OPTIONAL: a relay that FLEX+ may switch. The relay on takes the load off. relay_pin is the pin
+  # its input is on; GPIO16 to GPIO19, 21 to 23, 25 to 27, 32 and 33 are safe, if no clamp uses
+  # it. relay_inverted is "true" for a relay board that switches on when its input is low.
+  # relay: !include
+  #   file: packages/switch.yaml
+  #   vars:
+  #     relay_pin: GPIO26
+  #     relay_inverted: "false"

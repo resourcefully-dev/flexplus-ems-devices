@@ -16,7 +16,7 @@ in FLEX+.
 | Device | What FLEX+ gets | How | Manual |
 |---|---|---|---|
 | Shelly Pro 3EM, with or without its Switch add-on | A three-phase meter, and one on/off switch with the add-on | Two scripts that run on the meter itself | [devices/shelly/pro-3em](devices/shelly/pro-3em/README.md) |
-| An ESP32 with one to three CT clamps, on ESPHome | A meter, with each clamp as a phase | An ESPHome configuration flashed onto the board | [devices/esphome/ct-clamp](devices/esphome/ct-clamp/README.md) |
+| An ESP32 with one to three CT clamps, on ESPHome, with or without a relay | A meter, with each clamp as a phase, and one on/off switch with the relay | An ESPHome configuration flashed onto the board | [devices/esphome/ct-clamp](devices/esphome/ct-clamp/README.md) |
 | Any device built to the profile | A meter, a meter with one switch, or a battery | The vendor's own firmware | [spec](spec/README.md) |
 
 More brands will follow, each in a folder of its own under `devices/`.

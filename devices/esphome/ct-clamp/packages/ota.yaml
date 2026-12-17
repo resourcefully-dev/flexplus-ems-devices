@@ -1,0 +1,6 @@
+# OPTIONAL: new firmware over Wi-Fi. FLEX+ does not use it. Without it you always flash over
+# USB. It expects ota_password in secrets.yaml.
+
+ota:
+  - platform: esphome
+    password: !secret ota_password

@@ -6,8 +6,10 @@ configuration: ESPHome reads the clamps, and a small C++ file speaks the
 [FLEX+ MQTT profile](../../../spec/README.md), version 1, to FLEX+'s broker with the board's own
 certificate.
 
-To FLEX+ the board is a **meter without a switch**: it reports energy and power, serves the live
-view, and refuses commands to a switch it does not have. Nothing in FLEX+ changes for it.
+To FLEX+ the board is a **meter**: it reports energy and power, and serves the live view. With a
+relay on one of its pins it is a **meter with one switch**, which FLEX+ may use to take a load
+off for a while. The relay is optional. Without one, the board refuses commands to a switch it
+does not have.
 
 You test it in two stages, so a mistake shows up where it is cheap:
 
@@ -19,12 +21,17 @@ You test it in two stages, so a mistake shows up where it is cheap:
 
 | File | What it does |
 |---|---|
-| [`flexplus-ct.yaml`](flexplus-ct.yaml) | The board: Wi-Fi, which broker, which clamps. The only YAML you edit; the lines to change are marked `EDIT` |
-| [`flexplus_profile.h`](flexplus_profile.h) | The profile: reports on a fixed clock, the live view, the answers to every command, the counters kept across a restart |
+| [`flexplus-ct.yaml`](flexplus-ct.yaml) | Your board: its device id, and a list of the parts below it uses. The only YAML you edit; the lines to change are marked `EDIT` and `OPTIONAL` |
+| [`flexplus_profile.h`](flexplus_profile.h) | The profile: reports on a fixed clock, the live view, the answers to every command, the relay's rules, what is kept across a restart |
+| [`packages/board.yaml`](packages/board.yaml) | The ESP32 itself: its names, its log, its Wi-Fi network and its hotspot |
 | [`packages/flexplus-profile.yaml`](packages/flexplus-profile.yaml) | Wires the profile to the clock, the MQTT client and a once-a-second schedule |
 | [`packages/ct-clamp.yaml`](packages/ct-clamp.yaml) | One clamp: the ADC pin, the current, its calibration |
 | [`packages/connect-local.yaml`](packages/connect-local.yaml) | The broker on your computer: plain MQTT, port 1883 |
 | [`packages/connect-flexplus.yaml`](packages/connect-flexplus.yaml) | FLEX+'s broker: MQTT over TLS, port 8883, with the board's certificate |
+| [`packages/switch.yaml`](packages/switch.yaml) | Optional: a relay that FLEX+ may switch |
+| [`packages/wifi-second.yaml`](packages/wifi-second.yaml) | Optional: a second Wi-Fi network |
+| [`packages/api.yaml`](packages/api.yaml) | Optional: Home Assistant, and the board's log over Wi-Fi |
+| [`packages/ota.yaml`](packages/ota.yaml) | Optional: new firmware over Wi-Fi |
 | [`secrets.example.yaml`](secrets.example.yaml) | The layout of `secrets.yaml`, which holds the passwords and, later, the key |
 | [`find-device-id.py`](find-device-id.py) | Shows the board plugged in over USB and suggests a unique device id, from its MAC address |
 | [`bundle-to-secrets.py`](bundle-to-secrets.py) | Writes the bundle FLEX+ issues into `secrets.yaml` |
@@ -36,6 +43,8 @@ You test it in two stages, so a mistake shows up where it is cheap:
   boards) and a USB cable.
 - One to three CT clamps with a voltage output circuit: an SCT-013 with its burden resistor and
   a mid-point bias, or a ready-made clamp board, each on one of the ESP32's ADC1 pins.
+- For switching: a relay board whose input works on the ESP32's 3.3 V, and a contactor for the
+  circuit it switches.
 - A computer with Python 3, [ESPHome](https://esphome.io/guides/installing_esphome/) 2026.3 or
   later (`pip install esphome`), the [Mosquitto](https://mosquitto.org/) broker and clients, and
   `openssl`. On a Mac: `brew install esphome mosquitto`. Some boards also need the USB-to-serial
@@ -45,7 +54,7 @@ You test it in two stages, so a mistake shows up where it is cheap:
 
 The steps, in the order to do them:
 
-1. [Wire the clamps](#1-wire-the-clamps)
+1. [Wire the clamps](#1-wire-the-clamps), and the relay if there is one
 2. [Prepare the folder](#2-prepare-the-folder)
 3. [Test it against a broker on your computer](#3-test-it-against-a-broker-on-your-computer)
 4. [Register the board in FLEX+](#4-register-the-board-in-flex)
@@ -74,6 +83,24 @@ clamps, and FLEX+ shows them as L1, L2 and L3:
 
 Circuits that should show as separate meters in FLEX+ need a board each, each with its own
 device id and certificate: one board is one MQTT connection, which is one device in FLEX+.
+
+### Wire the relay
+
+Skip this without a relay. Have a qualified electrician do the mains side. The relay on the
+board switches the coil of a contactor, and the contactor switches the circuit.
+
+- **The relay is off in normal operation.** The relay switched on is what FLEX+ calls "reduced".
+  It is off at every start, and every safeguard ends with the relay off. So wire the contactor in
+  such a way that the load runs normally while the relay is off, and that switching the relay on
+  cuts the circuit (or, for a load FLEX+ should switch on rather than off, starts it). A board
+  that loses power then leaves the load as it normally is.
+- **The pin.** Use GPIO16 to 19, 21 to 23, 25 to 27, 32 or 33, and not one a clamp is on. GPIO34 to
+  39 can only read. GPIO0, 2, 5, 12 and 15 decide how the chip starts, GPIO6 to 11 belong to its
+  flash, GPIO1 and 3 to the USB port, and GPIO14 moves while it starts: a relay on one of those
+  can click at a start or keep the board from starting.
+- **Active low.** Many relay boards switch on when their input is **low**. For such a board, set
+  `relay_inverted` to `"true"` in step 2. Check it before the contactor is connected: after a
+  start the relay has to be off.
 
 ## 2. Prepare the folder
 
@@ -145,21 +172,29 @@ device id and certificate: one board is one MQTT connection, which is one device
 
 3. Set `mains_voltage` (230 in most of Europe), and list your clamps under `packages`: one
    `clamp_` entry per clamp, with its `phase` and its `adc_pin`. Uncomment the entries for a
-   second and a third clamp.
+   second and a third clamp. To call a clamp by its circuit in the board's log and in Home
+   Assistant, add its name under `vars`, for example `circuit: "Kitchen"`. FLEX+ keeps showing
+   L1 to L3.
+
+    With a relay, uncomment the `relay` entry at the end of the file too, and set its `relay_pin`
+    and `relay_inverted`.
 
 4. Copy `secrets.example.yaml` to `secrets.yaml` and fill it in:
 
     | Entry | What to put | Needed |
     |---|---|---|
     | `wifi_ssid`, `wifi_password` | The Wi-Fi network the board joins | Yes |
-    | `ap_password` | A password of your own, at least 8 characters, for the hotspot the board opens when it cannot reach that network | Yes |
+    | `ap_password` | A password of your own, at least 8 characters, for the hotspot the board opens when it cannot reach its Wi-Fi | Yes |
     | `local_broker` | The address of the computer you test from (`ipconfig getifaddr en0` on a Mac) | For step 3 |
-    | `api_encryption_key` | A key from `openssl rand -base64 32` | Optional: for Home Assistant, and the board's log over Wi-Fi |
-    | `ota_password` | A password of your own | Optional: for new firmware over Wi-Fi |
+    | `api_encryption_key` | A key from `openssl rand -base64 32` | With the `api` line: for Home Assistant, and the board's log over Wi-Fi |
+    | `ota_password` | A password of your own | With the `ota` line: for new firmware over Wi-Fi |
+    | `wifi2_ssid`, `wifi2_password` | A second network the board may join | With the `wifi_second` line |
 
-    FLEX+ uses neither of the two optional ones. To do without one, delete its block, `api:` or
-    `ota:`, from `flexplus-ct.yaml`: while the block is there, ESPHome stops on the missing
-    entry. Without `ota:` you always flash over USB, and without `api:` you read the log over USB.
+    The last three are optional, and FLEX+ uses none of them. Each belongs to one line under
+    `packages` in `flexplus-ct.yaml`. Put a `#` in front of that line to do without it, or take
+    the `#` away to use it. `api` and `ota` are on to begin with, and `wifi_second` is off. While
+    a line is on, ESPHome stops when its entry is missing. Without `ota` you always flash over
+    USB, and without `api` you read the log over USB.
 
 5. Check the configuration:
 
@@ -214,8 +249,8 @@ connected.
 
 **What you should see,** in the `mosquitto_sub` terminal:
 
-1. **At start**, on `<thing>/ems/state`: `no_rules`, because the board never holds a switch's
-   rules, then `no_config`, because it holds no reporting interval yet. `ts` is `null` when the
+1. **At start**, on `<thing>/ems/state`: `no_rules`, because the board holds no rules for a
+   switch, then `no_config`, because it holds no reporting interval yet. `ts` is `null` when the
    board's clock was not set yet at that moment.
 
     ```
@@ -262,12 +297,12 @@ No state message. For 20 seconds, every 2 seconds, on `<thing>/ems/live`:
 esp32-ct-a1b2c3/ems/live {"v":1,"ts":1796634012,"power_w":2047.5,"power_w_l1":2047.5,"current_a_l1":8.9}
 ```
 
-**Commands for a switch.** The board has none, and says so:
+**Commands for a switch, on a board without a relay.** It has no switch, and says so:
 
 ```sh
 mosquitto_pub -h localhost -q 1 -t '<thing>/ems/cmd' -m '{"type":"rules","id":"test-2","max_reduce_minutes":30,"min_gap_minutes":5,"daily_cap_minutes":240,"heartbeat_timeout_minutes":3,"switch_id":0}'
-mosquitto_pub -h localhost -q 1 -t '<thing>/ems/cmd' -m "{\"type\":\"reduce\",\"id\":\"test-3\",\"until\":$(($(date +%s) + 300))}"
 mosquitto_pub -h localhost -q 1 -t '<thing>/ems/cmd' -m "{\"type\":\"heartbeat\",\"ts\":$(date +%s)}"
+mosquitto_pub -h localhost -q 1 -t '<thing>/ems/cmd' -m "{\"type\":\"reduce\",\"id\":\"test-3\",\"until\":$(($(date +%s) + 60))}"
 ```
 
 ```
@@ -276,6 +311,32 @@ esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"no_rules","ts":179663
 ```
 
 and nothing for the heartbeat.
+
+**Commands for a switch, on a board with a relay.** This really switches the relay, so test with
+the contactor disconnected or with a load that may go off. Send the same three commands. The
+board takes the rules, says nothing to the heartbeat, and switches the relay on:
+
+```
+esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"rules","ts":1796634030,"id":"test-2","rules":{"max_reduce_minutes":30,"min_gap_minutes":5,"daily_cap_minutes":240,"heartbeat_timeout_minutes":3,"switch_id":0}}
+esp32-ct-a1b2c3/ems/state {"v":1,"reduced":true,"reason":"reduce","ts":1796634031,"id":"test-3"}
+```
+
+After the 60 seconds it switches the relay off by itself:
+
+```
+esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"until_passed","ts":1796634091}
+```
+
+- **A second reduce within five minutes** is refused with `min_gap`: the rules ask for five
+  minutes between two reductions.
+- **A reduce more than three minutes after the last heartbeat** is refused with `no_heartbeat`.
+  Send the heartbeat right before it, as FLEX+ does.
+- **Release.** After those five minutes, send the heartbeat and the reduce again, and end it
+  yourself. The answer is `release` with `"reduced":false`:
+
+    ```sh
+    mosquitto_pub -h localhost -q 1 -t '<thing>/ems/cmd' -m '{"type":"release","id":"test-5"}'
+    ```
 
 **Malformed commands** get `bad_command`:
 
@@ -289,14 +350,14 @@ because 61 is not one of the allowed intervals, and the board keeps reporting ev
 
 **Restart and reconnect.**
 
-- Press the board's EN (reset) button. It starts with `no_rules` only: it kept the interval. Its
-  counters carry on from where they were, and its first report after the start has no power.
+- Press the board's EN (reset) button. It starts with `no_rules` only, or with `boot` only once
+  it holds rules for its relay: it kept the interval, and the rules. A relay that was on is off.
+  Its counters carry on from where they were, and its first report after the start has no power.
 - Stop Mosquitto with Ctrl-C and start it again. Within a minute the board reconnects and
   publishes its last state again.
 
 When all of this matches, the board does what FLEX+ expects of it. The
-[conformance checklist](../../../spec/conformance-checklist.md) has every rule, the switch's
-aside.
+[conformance checklist](../../../spec/conformance-checklist.md) has every rule.
 
 ## 4. Register the board in FLEX+
 
@@ -319,8 +380,9 @@ openssl req -new -newkey rsa:2048 -nodes -keyout private-key.pem -out device.csr
 Choose `device.csr` in the dialog and download `certificate.pem`, `AmazonRootCA1.pem` and
 `thing.json` into the same folder. With the `private-key.pem` you made, that is the bundle.
 
-Do not link the board as an actuator: it has no switch. If someone does, FLEX+ shows the
-constraints as refused, naming the switch id.
+A board with a relay is also linked as an actuator, but only once it is connected: FLEX+ sends
+it the constraints at that moment. That is [step 7](#link-the-relay). Do not link a board without
+a relay. If someone does, FLEX+ shows the constraints as refused, naming the switch id.
 
 ## 5. Try the bundle from your computer
 
@@ -356,7 +418,7 @@ show up here.
       connection: !include packages/connect-flexplus.yaml
     ```
 
-3. **Flash it**, over USB or, if you kept the `ota:` block, over Wi-Fi:
+3. **Flash it**, over USB or, if you kept the `ota` line, over Wi-Fi:
 
     ```sh
     esphome run flexplus-ct.yaml
@@ -368,6 +430,9 @@ show up here.
     ```
     -> esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"no_rules","ts":1796640000}
     ```
+
+    A board with a relay says `boot` instead: it kept the rules from your test. FLEX+ replaces
+    them when you link the relay in step 7.
 
     The board still holds the 60-second interval from your test. FLEX+ sent the registered one
     when you registered the board, and the board missed it if it was not connected then. In
@@ -391,7 +456,8 @@ show up here.
 On the asset, under **Sensors**:
 
 1. **Last seen** shows a time, and **Last state** reads "No constraints on device", which is
-   right for a board without a switch. After the `config`, it reads "Reporting interval stored".
+   right for a board without a relay. With one that kept the rules from your test it reads
+   "Started, relay released". After the `config`, it reads "Reporting interval stored".
 2. **The first report** arrives at the next multiple of the reporting interval on the board's
    clock, :00, :05, :10 and so on for five minutes. It has the energy counters and no power yet;
    power comes from the second report on.
@@ -401,19 +467,66 @@ On the asset, under **Sensors**:
 
 [Check it works](../../../docs/check-it-works.md) has the rest, and what each failure looks like.
 
+### Link the relay
+
+Skip this without a relay.
+
+Follow [Link a switch as an actuator](../../../docs/register-in-flexplus.md#link-a-switch-as-an-actuator),
+with **Switch id** `0`. FLEX+ sends the constraints to the board. The board checks them against
+its own ceilings, stores them, and answers; FLEX+ then shows them as confirmed.
+
+The ceilings are in the firmware, so FLEX+ cannot widen them:
+
+| Constraint | The board accepts |
+|---|---|
+| Longest reduction | 1 to 120 minutes |
+| Shortest gap between reductions | 5 minutes or more |
+| Most reduced minutes a day (UTC) | 1 to 480 |
+| Heartbeat timeout | 2 to 15 minutes |
+| Switch id | 0 |
+
+To test, ask for a short reduction on the actuator in FLEX+ and release it. The relay switches
+on, the contactor acts, and the actuator shows **Reduced**, then **Normal** again.
+
 ## Calibrate the clamps
 
 The calibration in [`packages/ct-clamp.yaml`](packages/ct-clamp.yaml) is for one SCT-013 board.
 Another clamp, burden resistor or board reads differently, and every error ends up in FLEX+'s
 energy totals. To make your own:
 
-1. In `flexplus-ct.yaml` set the logger to `level: DEBUG` and flash. The log then shows each
-   clamp's raw value: `'L1 current' - Raw AC Value: 0.090A`.
+1. In `packages/board.yaml` set the logger to `level: DEBUG` and flash. The log then shows each
+   clamp's raw value: `'L1 current' - Raw AC Value: 0.090A`, or the circuit's name in
+   place of L1.
 2. Run loads you can measure with a reference, a clamp meter or a plug-in energy meter, from
    nothing to the most the circuit carries. Note the raw value and the reference current for
    each.
 3. Put the pairs under `calibrate_linear`, raw on the left and amps on the right, and set the
    logger back to `INFO`.
+
+## What the relay does on its own
+
+- **It switches off by itself** when the end time of a reduction passes, when the longest
+  reduction or the daily cap is reached, and when the board has not heard from FLEX+ for the
+  heartbeat timeout. None of this needs the connection to FLEX+.
+- **The longest reduction does not depend on the time server.** The board also measures it on its
+  own counter, which runs whatever its clock says.
+- **A clock that goes back more than 5 seconds ends a reduction**, as a clock that is lost does,
+  because the end time and the heartbeat timeout would move away with it. The state says
+  `time_not_synced`, and FLEX+ can ask again once the shortest gap has passed. Smaller steps are
+  ordinary corrections and change nothing.
+- **The gap between reductions and the daily cap are only as good as the clock.** The board counts
+  them on the clock from the time server. When that clock was wrong and is corrected, the board
+  starts the gap over, and keeps the minutes it counted for the rest of the day (UTC).
+- **It is off at every start**, a power cut and new firmware included.
+- **The board keeps the rules**, the day's reduced minutes and the end of the last reduction
+  across a restart, so a restart does not reset the daily cap or the gap between reductions.
+- **Someone switching it off in Home Assistant** ends the reduction; FLEX+ shows "Relay switched
+  off outside the script". Someone switching it on there does nothing: the board switches it off
+  again at once.
+- **There is no timer outside the firmware.** The profile recommends one that switches the relay
+  off even when the firmware has stopped, and this board has none: its own counter is part of the
+  firmware. When the firmware hangs, the chip's watchdog restarts the board after about 5
+  seconds, and the restart switches the relay off.
 
 ## What the board can and cannot measure
 
@@ -430,7 +543,8 @@ energy totals. To make your own:
   most one reporting interval, and the counters carry on from there.
 - **The clock.** The board reports only once NTP has set its clock. ESPHome cannot tell when a
   set clock later loses its time server, so the board keeps reporting on its own clock until it
-  restarts.
+  restarts. A reduction goes on in that case too, and still ends in time: at the end FLEX+ gave
+  it on the board's clock, and at the longest reduction on the board's own counter.
 
 ## When something is wrong
 
@@ -442,5 +556,8 @@ energy totals. To make your own:
 | Only `-x` lines, never `->` | The board is not connected to the broker. With `connect-local.yaml`, check `local_broker` in `secrets.yaml` and that Mosquitto was started with `local-broker.conf` |
 | State messages arrive but no reports | No interval held (send a `config`), or the clock is not set: the network blocks NTP. The live view refuses with `time_not_synced` in that case too |
 | The live view shows nothing, and the log no `<- cmd` | The board does not get the `watch`: check that `thing_name` is the device id registered in FLEX+ |
+| A `reduce` is answered `no_rules` on a board with a relay | The board holds no rules. At FLEX+, link it as an actuator (step 7). In the local test, send the `rules` first |
+| `rules_above_ceiling` with `"field":"switch_id"` | The `relay` entry in `flexplus-ct.yaml` is still commented out, or the rules name another switch than 0 |
+| The relay is on after a start, and off when reduced | The relay board is active low: set `relay_inverted` to `"true"` |
 | A phase reads 0 with a load on it | The clamp is around the whole cable, or on the wrong pin. With `DEBUG` logging, check its raw value changes with the load |
 | Power is far off a reference meter | Calibrate the clamp, and check `mains_voltage` |
