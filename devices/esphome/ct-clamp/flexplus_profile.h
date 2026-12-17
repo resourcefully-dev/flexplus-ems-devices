@@ -251,6 +251,7 @@ class Meter {
   // reaches a multiple of the reporting interval.
   void tick() {
     this->check_switch();
+    this->check_day();
     if (!this->synced() || this->interval_ == 0)
       return;
     int64_t now = this->now();
@@ -467,6 +468,26 @@ class Meter {
       this->save_day(this->accrued_at_);
   }
 
+  // A clock that jumped ahead and was corrected leaves the last reduction's end in the future, and
+  // would hold back every reduce until then. When the clock passes into a new UTC day and the end
+  // is still ahead, it counts as now: the gap starts over, and a count held for a later day goes.
+  void check_day() {
+    if (!this->synced())
+      return;
+    int64_t t = this->now();
+    int64_t day = t / DAY_SECONDS;
+    bool new_day = this->seen_day_ >= 0 && day > this->seen_day_;
+    this->seen_day_ = day;
+    if (!new_day || this->reduced_ || this->last_release_ <= t)
+      return;
+    if (this->used_day_ > day) {
+      this->used_day_ = day;
+      this->used_ = 0;
+    }
+    this->last_release_ = t;
+    this->save_day(t);
+  }
+
   void handle_heartbeat(JsonObject cmd, const std::string &id) {
     if (!cmd["ts"].is<double>()) {
       this->publish_state("bad_command", id);
@@ -504,6 +525,8 @@ class Meter {
       this->reduced_ = true;
       this->reduced_since_ = t;
       this->reduced_since_ms_ = esphome::millis();
+      // A heartbeat held from before the clock went back would otherwise outlast its timeout.
+      this->last_heartbeat_ = std::min(this->last_heartbeat_, (double) t);
       // Written before the relay moves: if the board resets on it, the gap and the count hold.
       this->save_day(t);
     }
@@ -661,6 +684,7 @@ class Meter {
   double last_heartbeat_{0};  // 0: none held
   int64_t used_day_{-1};
   int64_t used_{0};        // reduced seconds in used_day_, up to accrued_at_
+  int64_t seen_day_{-1};   // the UTC day at the last synced tick; -1: none since the start
   int64_t accrued_at_{0};  // while reduced, the last synced check
   int64_t day_saved_at_{0};
 };

@@ -227,6 +227,34 @@ static void switch_tests() {
     Board c(NOON); c.rules(30, 5, 3, 3); c.beat(); expect(says(c.reduce(60), "daily_cap", false, "red"), "a count held for a later day is kept");
   }
 
+  std::cout << "The clock goes back while released\n";
+  {
+    wipe(); Board b(NOON); b.rules(30, 5, 240, 3); b.beat(); clk.t -= 3600;
+    expect(says(b.reduce(1500), "reduce", true, "red"), "an hour back, then a reduce");
+    int n = b.wait(1600, false, v); show(v); expect(n == 181 && says(v, "heartbeat_timeout", false, ""), "the heartbeat held from before counts from the start of the reduction: lost after 181 s");
+  }
+
+  std::cout << "The clock jumps years ahead while reduced, and is corrected\n";
+  {
+    const time_t MIDNIGHT = NOON + 43200;
+    auto jump = [](Board &b) { b.rules(30, 5, 3, 3); b.beat(); b.reduce(600); run(b.m, 50, 1.0f); since(); clk.t += 315360000; b.m.tick(); };
+    auto next_day = [&](Board &b, const std::string &what) {
+      clk.t = MIDNIGHT - 2; b.m.tick(); b.beat(); expect(says(b.reduce(60), "min_gap", false, "red"), what + "refused for the rest of the UTC day");
+      run(b.m, 2, 1.0f); b.beat(); expect(says(b.reduce(60), "min_gap", false, "red"), what + "at midnight the gap starts over");
+      run(b.m, 299, 1.0f); b.beat(); expect(says(b.reduce(60), "min_gap", false, "red"), what + "and is kept in full: refused after 299 s");
+      run(b.m, 1, 1.0f); since(); expect(says(b.reduce(600), "reduce", true, "red"), what + "then a reduce works again");
+      int n = b.wait(400, true, v); expect(n == 180 && says(v, "daily_cap", false, ""), what + "with the new day's whole cap"); };
+    { wipe(); Board b(NOON); jump(b); v = since(); show(v); expect(says(v, "heartbeat_timeout", false, "") && !b.relay.on, "released at once");
+      clk.t = NOON + 100; run(b.m, 1, 1.0f); next_day(b, ""); }
+    { wipe(); { Board b(NOON); jump(b); pending.clear(); } Board b(NOON + 100); run(b.m, 1, 1.0f); next_day(b, "after a restart: "); }
+    // What was cleared at midnight is in flash.
+    wipe(); { Board b(NOON); jump(b); clk.t = MIDNIGHT - 1; b.m.tick(); run(b.m, 1, 1.0f); pending.clear(); }
+    { Board b(MIDNIGHT + 300); b.beat(); expect(says(b.reduce(60), "reduce", true, "red"), "a restart after that midnight keeps it cleared"); }
+    // An ordinary midnight clears nothing.
+    wipe(); { Board b(MIDNIGHT - 100); b.rules(30, 5, 240, 3); b.beat(); b.reduce(40); run(b.m, 339, 1.0f); b.beat(); expect(says(b.reduce(60), "min_gap", false, "red"), "an end before an ordinary midnight keeps its gap");
+      run(b.m, 1, 1.0f); since(); expect(says(b.reduce(60), "reduce", true, "red"), "and no more than that: allowed at 300 s"); }
+  }
+
   std::cout << "The relay switched by something else\n";
   {
     wipe(); Board b(NOON); since(); b.relay.write(true); expect(!b.relay.on && since().empty(), "turned on without rules: off again, no message");
