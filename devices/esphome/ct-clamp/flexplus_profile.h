@@ -17,7 +17,8 @@
 //   flexplus::meter.switch_changed(<on>);              whenever the relay turned on or off
 //
 // The relay on is "reduced". It is off at every start, and off again whenever anything but a
-// reduce turns it on.
+// reduce turns it on. A clock that goes back while reduced counts as lost, and the longest
+// reduction is also measured on millis(), so no time server can stretch a reduction.
 //
 // A CT clamp measures the size of the current and not its direction, so the board counts every
 // watt as import and its export counter stays 0. Power is the current times a nominal voltage.
@@ -310,7 +311,7 @@ class Meter {
 
   // Store the energy counters now, and a running reduction, so a restart does not lose them.
   void save() {
-    if (this->reduced_ && this->synced()) {
+    if (this->reduced_ && this->clock_ok()) {
       int64_t t = this->now();
       this->accrue(t);
       this->save_day(t);
@@ -356,6 +357,9 @@ class Meter {
 
   bool synced() const { return this->clock_ != nullptr && this->clock_->now().is_valid(); }
   int64_t now() const { return (int64_t) this->clock_->now().timestamp; }
+  // Synced, and not gone back since the last check of a running reduction: every limit on the
+  // reduction would move away with it, so such a clock counts as lost until the relay is off.
+  bool clock_ok() const { return this->synced() && (!this->reduced_ || this->now() >= this->accrued_at_); }
 
   bool live_ok(const Phase &p, uint32_t now_ms) const {
     return p.active && !std::isnan(p.watts) && now_ms - p.last_sample_ms <= LIVE_MAX_AGE_MS;
@@ -383,10 +387,11 @@ class Meter {
   bool has_rules() const { return this->set_relay_ && this->rules_held_; }
   int64_t rule_seconds(RuleIndex rule) const { return (int64_t) this->rules_.value[rule] * 60; }
 
-  // Count the reduced seconds up to t in t's UTC day.
+  // Count the reduced seconds up to t in t's UTC day. Only a later day starts from zero: a clock
+  // that goes back across midnight does not give the day's cap back.
   void accrue(int64_t t) {
     int64_t day = t / DAY_SECONDS;
-    if (day != this->used_day_) {
+    if (day > this->used_day_) {
       this->used_day_ = day;
       this->used_ = this->reduced_ ? std::max<int64_t>(0, t - std::max(this->accrued_at_, day * DAY_SECONDS)) : 0;
     } else if (this->reduced_) {
@@ -408,12 +413,18 @@ class Meter {
     return this->used_ >= this->rule_seconds(DAILY_CAP);
   }
   bool heartbeat_lost(int64_t t) const { return t - this->last_heartbeat_ > this->rule_seconds(HEARTBEAT_TIMEOUT); }
-  bool max_reached(int64_t t) const { return t >= this->reduced_since_ + this->rule_seconds(MAX_REDUCE); }
+  // On the clock, or on the board's own counter, which needs no time source. 120 minutes is far
+  // below where millis() wraps.
+  bool max_reached(int64_t t) const {
+    int64_t max = this->rule_seconds(MAX_REDUCE);
+    uint32_t elapsed_ms = esphome::millis() - this->reduced_since_ms_;
+    return t >= this->reduced_since_ + max || elapsed_ms >= max * 1000;
+  }
 
   // Released, and the reduction ends now. Without a clock it ends at the last synced check.
   void end_reduction() {
     bool was_reduced = this->reduced_;
-    int64_t t = this->synced() ? this->now() : this->accrued_at_;
+    int64_t t = this->clock_ok() ? this->now() : this->accrued_at_;
     if (was_reduced)
       this->accrue(t);
     this->reduced_ = false;  // Before the relay moves, so switch_changed() knows who did it.
@@ -431,7 +442,7 @@ class Meter {
 
   // The fallback rule that releases at t, or nullptr. When several hold, the profile sets the order.
   const char *release_reason() {
-    if (!this->synced())
+    if (!this->clock_ok())
       return "time_not_synced";
     int64_t t = this->now();
     if (this->heartbeat_lost(t))
@@ -452,8 +463,7 @@ class Meter {
       return;
     }
     // No rule released, so cap_reached() counted up to now.
-    int64_t since_save = this->accrued_at_ - this->day_saved_at_;
-    if (since_save >= DAY_SAVE_SECONDS || since_save < 0)
+    if (this->accrued_at_ - this->day_saved_at_ >= DAY_SAVE_SECONDS)
       this->save_day(this->accrued_at_);
   }
 
@@ -468,7 +478,7 @@ class Meter {
 
   // Why a reduce is refused, or nullptr. The order is the profile's.
   const char *rejection(JsonObject cmd) {
-    if (!this->synced())
+    if (!this->clock_ok())
       return "time_not_synced";
     int64_t t = this->now();
     if (!cmd["until"].is<double>() || cmd["until"].as<double>() <= t)
@@ -493,6 +503,7 @@ class Meter {
       int64_t t = this->accrued_at_;  // rejection() counted up to now.
       this->reduced_ = true;
       this->reduced_since_ = t;
+      this->reduced_since_ms_ = esphome::millis();
       // Written before the relay moves: if the board resets on it, the gap and the count hold.
       this->save_day(t);
     }
@@ -586,7 +597,8 @@ class Meter {
   }
 
   void publish_state(const char *reason, const std::string &id = "", const char *field = nullptr) {
-    bool synced = this->synced();
+    // No ts from a clock the message itself calls lost.
+    bool synced = this->clock_ok() && std::strcmp(reason, "time_not_synced") != 0;
     int64_t ts = synced ? this->now() : 0;
     std::string payload = esphome::json::build_json([&](JsonObject root) {
       root["v"] = 1;
@@ -643,6 +655,7 @@ class Meter {
   StoredRules rules_{};
   bool reduced_{false};
   int64_t reduced_since_{0};
+  uint32_t reduced_since_ms_{0};
   double until_{0};
   int64_t last_release_{0};
   double last_heartbeat_{0};  // 0: none held

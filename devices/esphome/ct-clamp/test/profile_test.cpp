@@ -3,8 +3,8 @@
 // reports and their averages, the live view, every command a meter without a switch gets,
 // reconnect, a clock that steps back, a new interval and a restart. Then the same for a board with
 // a relay: the spec's worked example, every refusal, every fallback rule, the daily count and the
-// minimum gap across a restart, rules changed while reduced, a lost clock and a relay switched by
-// something else. Run it with ./run.sh.
+// minimum gap across a restart, rules changed while reduced, a clock that is lost, goes back or
+// stands still, and a relay switched by something else. Run it with ./run.sh.
 #include "flexplus_profile.h"
 #include <algorithm>
 #include <iostream>
@@ -183,6 +183,48 @@ static void switch_tests() {
     clk.t += 50; b.m.tick(); expect(since().empty() && says(b.cmd(R"({"type":"release","id":"rel"})"), "release", false, "rel"), "then silence; release still answers");
     clk.valid = true; clk.t = NOON + 100 + 299; b.beat(); expect(says(b.reduce(60), "min_gap", false, "red"), "the gap counts from the last synced check: refused 299 s after it");
     clk.t++; expect(says(b.reduce(60), "reduce", true, "red"), "and allowed at 300 s");
+  }
+
+  std::cout << "The clock goes back while reduced\n";
+  {
+    auto start = [](Board &b) { b.rules(30, 5, 240, 3); b.beat(); b.reduce(600); run(b.m, 100, 1.0f); since(); };
+    wipe(); Board b(NOON); start(b);
+    b.m.tick(); expect(since().empty() && b.relay.on, "the same second twice is no step back");
+    clk.t -= 1; b.m.tick(); v = since(); show(v);
+    expect(is(v, R"({"v":1,"reduced":false,"reason":"time_not_synced","ts":null})") && !b.relay.on, "one second back: released as on a lost clock");
+    clk.t = NOON + 100 + 299; b.beat(); expect(says(b.reduce(60), "min_gap", false, "red"), "the reduction ended at the last check before it: refused 299 s later");
+    clk.t++; expect(says(b.reduce(60), "reduce", true, "red"), "and allowed at 300 s");
+    wipe(); Board c(NOON); start(c); clk.t -= 3600;
+    v = c.reduce(600); show(v); expect(says(v, "time_not_synced", true, "red") && has(v[0], "\"ts\":null"), "a reduce before the next check does not extend it: time_not_synced");
+    c.m.tick(); expect(says(since(), "time_not_synced", false, "") && !c.relay.on, "nor hide the step from that check");
+    wipe(); Board d(NOON); start(d); clk.t -= 3600;
+    expect(says(d.cmd(R"({"type":"release","id":"rel"})"), "release", false, "rel") && !d.relay.on, "a release before the next check is carried out");
+    clk.t = NOON + 100 + 299; d.beat(); expect(says(d.reduce(60), "min_gap", false, "red"), "and the gap counts from the last check before the step");
+  }
+
+  std::cout << "The clock stands still while reduced\n";
+  {
+    auto idle = [](Board &b, int n) { for (int i = 0; i < n; i++) { fake_millis += 1000; b.m.tick(); } };  // seconds the clock does not see
+    wipe(); fake_millis = UINT32_MAX - 30000; Board b(NOON); b.rules(2, 5, 240, 3); b.beat(); b.reduce(3000);
+    idle(b, 119); expect(since().empty() && b.relay.on, "119 s by the board's own counter, which wraps on the way: still reduced");
+    idle(b, 1); v = since(); show(v); expect(says(v, "max_duration", false, "") && !b.relay.on, "120 s by it: max_duration");
+    wipe(); Board c(NOON); c.rules(2, 5, 240, 3); c.beat(); c.reduce(3000); fake_millis += 120000;
+    expect(says(c.reduce(3000), "max_duration", true, "red"), "an extension at that point: max_duration");
+    wipe(); Board d(NOON); d.rules(30, 5, 240, 3); d.beat(); d.reduce(1500); idle(d, 200); d.rules(3, 5, 240, 3); idle(d, 1);
+    expect(says(since(), "max_duration", false, ""), "it follows the rules in force");
+  }
+
+  std::cout << "The daily count when the clock goes back a day\n";
+  {
+    const time_t MIDNIGHT = NOON + 43200;
+    wipe(); Board b(MIDNIGHT); b.rules(30, 5, 3, 3); b.beat(); b.reduce(600); run(b.m, 100, 1.0f);
+    clk.t -= 200; b.m.tick(); run(b.m, 1, 1.0f);
+    clk.t = MIDNIGHT + 1000; if (b.relay.on) b.cmd(R"({"type":"release","id":"rel"})");
+    clk.t += 400; b.beat(); b.reduce(600); int n = b.wait(400, true, v);
+    expect(n == 80 && says(v, "daily_cap", false, ""), "back across midnight and forward again: 100 of the 180 s stay used");
+    flexplus::StoredDay later{MIDNIGHT / 86400, 180, NOON - 1000}; wipe();
+    auto pref = global_preferences->make_preference<flexplus::StoredDay>(fnv1_hash("flexplus_day"), true); pref.save(&later); global_preferences->sync();
+    Board c(NOON); c.rules(30, 5, 3, 3); c.beat(); expect(says(c.reduce(60), "daily_cap", false, "red"), "a count held for a later day is kept");
   }
 
   std::cout << "The relay switched by something else\n";

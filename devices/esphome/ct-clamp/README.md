@@ -508,16 +508,22 @@ energy totals. To make your own:
 - **It switches off by itself** when the end time of a reduction passes, when the longest
   reduction or the daily cap is reached, and when the board has not heard from FLEX+ for the
   heartbeat timeout. None of this needs the connection to FLEX+.
+- **The longest reduction does not depend on the time server.** The board also measures it on its
+  own counter, which runs whatever its clock says.
+- **A clock that goes back ends a reduction**, as a clock that is lost does, because the end time
+  and the heartbeat timeout would move away with it. The state says `time_not_synced`, and FLEX+
+  can ask again once the shortest gap has passed.
 - **It is off at every start**, a power cut and new firmware included.
 - **The board keeps the rules**, the day's reduced minutes and the end of the last reduction
-  across a restart, so a restart does not reset the daily cap or the gap between reductions.
+  across a restart, so a restart does not reset the daily cap or the gap between reductions. A
+  clock that goes back a day does not reset the cap either.
 - **Someone switching it off in Home Assistant** ends the reduction; FLEX+ shows "Relay switched
   off outside the script". Someone switching it on there does nothing: the board switches it off
   again at once.
 - **There is no timer outside the firmware.** The profile recommends one that switches the relay
-  off even when the firmware has stopped, and this board has none. When the firmware hangs, the
-  chip's watchdog restarts the board after about 5 seconds, and the restart switches the relay
-  off.
+  off even when the firmware has stopped, and this board has none: its own counter is part of the
+  firmware. When the firmware hangs, the chip's watchdog restarts the board after about 5
+  seconds, and the restart switches the relay off.
 
 ## What the board can and cannot measure
 
@@ -533,8 +539,9 @@ energy totals. To make your own:
   at a clean restart. After a power cut the board loses the energy since its last report, at
   most one reporting interval, and the counters carry on from there.
 - **The clock.** The board reports only once NTP has set its clock. ESPHome cannot tell when a
-  set clock later loses its time server, so the board keeps reporting, and keeps timing a
-  reduction, on its own clock until it restarts.
+  set clock later loses its time server, so the board keeps reporting on its own clock until it
+  restarts. A reduction goes on in that case too, and still ends in time: at the end FLEX+ gave
+  it on the board's clock, and at the longest reduction on the board's own counter.
 
 ## When something is wrong
 
