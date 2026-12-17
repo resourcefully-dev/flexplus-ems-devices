@@ -35,10 +35,12 @@ More brands will follow, each in a folder of its own under `devices/`.
 5. **[Check it works](docs/check-it-works.md)** in the FLEX+ app: Last seen, the live view, and
    what the common failures look like.
 
+**For an ESP32 with CT clamps, the quick route is the [setup wizard](wizard/README.md)**: a page in
+your browser that does steps 2 to 4 with you, from the board plugged in over USB to FLEX+.
+[Its manual](devices/esphome/ct-clamp/README.md) walks through the same steps by hand.
+
 For the Shelly Pro 3EM, [its manual](devices/shelly/pro-3em/README.md) walks through steps 3
-to 5 with the meter's own settings. For an ESP32 with CT clamps,
-[its manual](devices/esphome/ct-clamp/README.md) walks through steps 2 to 5, from a broker on
-your own computer to FLEX+.
+to 5 with the meter's own settings.
 
 ## What is here
 
@@ -47,6 +49,7 @@ your own computer to FLEX+.
 | `docs/` | The four guides of the steps above: [check your device](docs/check-your-device.md), [register in FLEX+](docs/register-in-flexplus.md), [connect to FLEX+](docs/connect-to-flexplus.md) and [check it works](docs/check-it-works.md). They hold for every device |
 | `devices/` | One folder per brand and model, with the manual and the scripts that go on the device: [Shelly Pro 3EM](devices/shelly/pro-3em/README.md), [ESP32 CT clamp sensor](devices/esphome/ct-clamp/README.md) |
 | [`spec/`](spec/README.md) | The FLEX+ MQTT profile, version 1, in chapters: [common rules](spec/common-rules.md), [meters and switches](spec/meters-and-switches.md), [storage devices](spec/storage-devices.md) and a [conformance checklist](spec/conformance-checklist.md) |
+| [`wizard/`](wizard/README.md) | The setup wizard for the ESP32, a page in your browser |
 | `tools/` | Scripts for the maintainers of this repository: [`check-shelly-scripts.sh`](tools/check-shelly-scripts.sh) keeps the Shelly scripts equal to their source, [`build-site.sh`](tools/build-site.sh) builds the documentation site |
 
 ## The documentation site
