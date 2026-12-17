@@ -1,0 +1,217 @@
+"""The server and the whole way through the wizard, against the made-up board of --demo."""
+
+import http.client
+import json
+import shutil
+import tempfile
+import threading
+import time
+import unittest
+
+from common import API_KEY
+import demo
+from jobs import HIDDEN
+from server import App, make_server
+
+PASSWORD = 'a"b\\c#d: é'
+
+
+class Page:
+    """What the page does: calls with the token."""
+
+    def __init__(self, server):
+        self.server, self.token = server, server.token
+        self.raw = b""
+
+    def request(self, method, path, data=None, host=None, token=None, headers=None):
+        port = self.server.server_address[1]
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        connection.putrequest(method, path, skip_host=True)
+        connection.putheader("Host", host or f"127.0.0.1:{port}")
+        token = self.token if token is None else token
+        if token:
+            connection.putheader("X-Wizard-Token", token)
+        body = b"" if data is None else json.dumps(data).encode()
+        for name, value in (headers or {"Content-Length": str(len(body))}).items():
+            connection.putheader(name, value)
+        connection.endheaders(body)
+        response = connection.getresponse()
+        answer = response.read()
+        self.raw += answer
+        connection.close()
+        return response.status, answer, response.headers
+
+    def get(self, path):
+        status, body, _ = self.request("GET", "/api/" + path)
+        return status, json.loads(body)
+
+    def post(self, path, data=None):
+        status, body, _ = self.request("POST", "/api/" + path, data or {})
+        return status, json.loads(body)
+
+
+class Served(unittest.TestCase):
+    def setUp(self):
+        demo.MINUTE, self.minute = 0.3, demo.MINUTE
+        self.root = tempfile.mkdtemp()
+        self.app = App(demo.DemoRunner(), self.root)
+        self.server = make_server(self.app)
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.page = Page(self.server)
+        self.addCleanup(self.close)
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.app.close()
+        shutil.rmtree(self.root)
+        demo.MINUTE = self.minute
+
+    def wait(self, what, seconds=20):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            result = what()
+            if result:
+                return result
+            time.sleep(0.05)
+        self.fail("it did not happen in time")
+
+    def job(self, number):
+        return self.wait(lambda: (lambda output: output["state"] != "running" and output)(self.page.get(f"jobs/{number}")[1]))
+
+
+class Access(Served):
+    def test_token(self):
+        for token in ("", "wrong", self.page.token + "x"):
+            self.assertEqual(self.page.request("GET", "/api/status", token=token or "x")[0], 403)
+        self.page.token = ""
+        self.assertEqual(self.page.get("status")[0], 403)
+        self.assertEqual(self.page.post("board")[0], 403)
+
+    def test_host(self):
+        port = self.server.server_address[1]
+        for host in ("evil.example", f"evil.example:{port}", "127.0.0.1", f"127.0.0.1:{port + 1}"):
+            self.assertEqual(self.page.request("GET", "/api/status", host=host)[0], 403, host)
+            self.assertEqual(self.page.request("GET", "/", host=host)[0], 403, host)
+        self.assertEqual(self.page.request("GET", "/api/status", host=f"localhost:{port}")[0], 200)
+
+    def test_this_computer_only(self):
+        self.assertEqual(self.server.server_address[0], "127.0.0.1")
+
+    def test_pages(self):
+        for path in ("/", "/app.js", "/style.css", "/logo.svg", "/mark.png"):
+            status, body, headers = self.page.request("GET", path, token="")
+            self.assertEqual(status, 200, path)
+            self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
+            self.assertNotIn(self.server.token.encode(), body)
+        for path in ("/wizard.py", "/../wizard.py", "/static/app.js"):
+            self.assertEqual(self.page.request("GET", path)[0], 404, path)
+
+    def test_bad_calls(self):
+        self.assertEqual(self.page.request("POST", "/api/board", headers={"Content-Length": "99999999"})[0], 413)
+        self.assertEqual(self.page.request("POST", "/api/board", headers={"Content-Length": "-5"})[0], 413)
+        self.assertEqual(self.page.request("POST", "/api/board", data=[1])[0], 400)
+        self.assertEqual(self.page.get("nothing")[0], 404)
+        self.assertEqual(self.page.get("devices/..%2f..")[0], 400)
+        self.assertEqual(self.page.get("devices/unknown")[0], 404)
+        self.assertEqual(self.page.post("devices/unknown/flash")[0], 404)
+
+
+class Walk(Served):
+    def create(self):
+        board = self.page.post("board")[1]
+        status, answer = self.page.post("devices", {"mac": board["mac"], "id": "Not Good"})
+        self.assertEqual((status, list(answer["fields"])), (400, ["id"]))
+        status, device = self.page.post("devices", {"mac": board["mac"], "id": board["device_id"]})
+        self.assertEqual(status, 200, device)
+        self.assertEqual(self.page.post("devices", {"mac": board["mac"], "id": board["device_id"]})[0], 409)
+        return f"devices/{device['id']}"
+
+    def configure(self, device, relay=True):
+        status, answer = self.page.post(f"{device}/electrical", {
+            "voltage": 230, "clamps": [{"pin": 39, "name": "Kitchen"}, {"pin": 34, "name": ""}],
+            "relay": {"on": relay, "pin": 26, "inverted": False}})
+        self.assertEqual(status, 200, answer)
+        status, answer = self.page.post(f"{device}/network", {
+            "wifi_ssid": "home", "wifi_password": PASSWORD, "hotspot_same": True, "api": True, "api_key": API_KEY})
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(answer["saved"], ["ap_password", "api_encryption_key", "wifi_password"])
+
+    def ask(self, device, name):
+        status, answer = self.page.post(f"{device}/command", {"name": name})
+        self.assertEqual(status, 200, answer)
+
+    def test_whole_way(self):
+        device = self.create()
+        self.assertEqual(self.page.post(f"{device}/flash")[0], 409)
+        self.configure(device)
+        self.assertEqual(self.page.post(f"{device}/command", {"name": "interval"})[0], 409)
+
+        job = self.job(self.page.post(f"{device}/config")[1]["job"])
+        self.assertEqual(job["state"], "ok")
+        self.assertIn(HIDDEN, "\n".join(job["lines"]))
+        self.assertNotIn("made-up-password", "\n".join(job["lines"]))
+
+        self.assertEqual(self.page.post(f"{device}/broker-start", {"address": "localhost"})[0], 400)
+        status, answer = self.page.post(f"{device}/broker-start", {"address": "192.0.2.7"})
+        self.assertEqual((status, answer["test"]["running"]), (200, True))
+        number = self.page.post(f"{device}/flash")[1]["job"]
+        self.assertEqual(self.page.post(f"{device}/config")[0], 409, "one job on the board at a time")
+        self.assertEqual(self.job(number)["state"], "ok")
+        test = lambda: self.page.get(f"{device}/messages?since=0")[1]["test"]  # noqa: E731
+        self.wait(lambda: test()["heard"])
+        self.ask(device, "interval")
+        self.wait(lambda: test()["reports"] >= 2)
+        self.ask(device, "live")
+        self.wait(lambda: test()["passed"])
+        self.assertIs(self.page.get(device)[1]["done"]["local"], True)
+        for name, reason in (("rules", "rules"), ("reduce", "reduce"), ("release", "release")):
+            self.ask(device, name)
+            self.wait(lambda: test()["answers"].get(name) == reason)
+        self.assertEqual(test()["problems"], 0)
+
+        self.assertEqual(self.page.post(f"{device}/connect")[0], 409)
+        self.assertIn("CERTIFICATE REQUEST", self.page.post(f"{device}/key")[1]["csr"])
+        for kind, status in (("name", 400), ("key", 400), ("good", 200)):
+            files = self.page.post(f"{device}/demo-bundle", {"kind": kind})[1]
+            self.assertEqual(self.page.post(f"{device}/bundle", files)[0], status, kind)
+        self.job(self.page.post(f"{device}/try")[1]["job"])
+        self.assertTrue(self.page.get(device)[1]["try"]["ok"])
+        self.assertEqual(self.job(self.page.post(f"{device}/connect")[1]["job"])["state"], "ok")
+        answer = self.page.get(device)[1]
+        self.assertTrue(answer["done"]["connected"])
+        self.assertEqual(answer["connection"], "flexplus")
+        self.assertFalse(answer["test"]["running"])
+        folder = self.app.workspace.folder(answer["id"])
+        self.assertIn("connect-flexplus.yaml", (folder / "flexplus-ct.yaml").read_text())
+
+        # Nothing that was answered, in any call, held a saved secret.
+        key = (folder / "bundle" / "private-key.pem").read_text().splitlines()[1]
+        for secret in (PASSWORD, json.dumps(PASSWORD)[1:-1], API_KEY, key):
+            self.assertNotIn(secret.encode(), self.page.raw)
+        remembered = (folder / "wizard.json").read_text()
+        self.assertNotIn(json.dumps(PASSWORD, ensure_ascii=False)[1:-1], remembered)
+        self.assertNotIn(API_KEY, remembered)
+
+    def test_a_change_asks_for_the_checks_again(self):
+        device = self.create()
+        self.configure(device)
+        self.job(self.page.post(f"{device}/config")[1]["job"])
+        self.assertTrue(self.page.get(device)[1]["done"]["config"])
+        self.configure(device)
+        self.assertTrue(self.page.get(device)[1]["done"]["config"], "the same values change nothing")
+        self.configure(device, relay=False)
+        self.assertNotIn("config", self.page.get(device)[1]["done"])
+        self.page.post(f"{device}/broker-start", {"address": "192.0.2.7"})
+        status, answer = self.page.post(f"{device}/command", {"name": "rules"})
+        self.assertEqual(status, 409)
+        self.assertIn("no relay", answer["error"])
+
+    def test_missing_tool(self):
+        self.app.runner.missing.add("mosquitto")
+        tools = {tool["name"]: tool["found"] for tool in self.page.get("status")[1]["tools"]}
+        self.assertEqual((tools["mosquitto"], tools["esphome"]), (False, True))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -12,7 +12,7 @@ cd "$(dirname "$0")/.."
 rm -rf .site-src .site
 mkdir .site-src
 # Tracked files and new ones not ignored, so credentials and local notes never reach the site.
-git ls-files -co --exclude-standard -- README.md LICENSE docs spec devices tools |
+git ls-files -co --exclude-standard -- README.md LICENSE docs spec devices tools wizard/README.md |
 	while IFS= read -r file; do
 		[ -f "$file" ] || continue
 		mkdir -p ".site-src/$(dirname "$file")"

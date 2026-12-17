@@ -41,6 +41,7 @@ theme:
 nav:
   - Home: README.md
   - Guides:
+      - Setup wizard (ESP32): wizard/README.md
       - Check your device locally: docs/check-your-device.md
       - Register in FLEX+: docs/register-in-flexplus.md
       - Connect to FLEX+: docs/connect-to-flexplus.md

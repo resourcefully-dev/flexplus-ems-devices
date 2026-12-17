@@ -1,0 +1,32 @@
+# The setup wizard's unit tests. The oldest Python is the one macOS comes with; on the newer one
+# ESPHome is installed as well, and checks every configuration the wizard can write.
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  wizard:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python-version: "3.9"
+            os: ubuntu-24.04 # later ones have no Python 3.9
+          - python-version: "3.12"
+            os: ubuntu-latest
+            esphome: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - if: matrix.esphome
+        run: pip install "esphome>=2026.3"
+      - run: python3 -m unittest discover wizard/tests

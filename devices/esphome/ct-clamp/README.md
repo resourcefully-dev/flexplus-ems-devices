@@ -6,6 +6,9 @@ configuration: ESPHome reads the clamps, and a small C++ file speaks the
 [FLEX+ MQTT profile](../../../spec/README.md), version 1, to FLEX+'s broker with the board's own
 certificate.
 
+**The quick route is the [setup wizard](../../../wizard/README.md)**, a page in your browser that does
+steps 2 to 6 below with you. This manual is the route by hand, and explains what the wizard does.
+
 To FLEX+ the board is a **meter**: it reports energy and power, and serves the live view. With a
 relay on one of its pins it is a **meter with one switch**, which FLEX+ may use to take a load
 off for a while. The relay is optional. Without one, the board refuses commands to a switch it

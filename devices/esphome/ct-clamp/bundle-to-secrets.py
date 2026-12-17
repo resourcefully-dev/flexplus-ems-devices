@@ -32,6 +32,9 @@ KEYS = (
 )
 
 
+HEADING = "# The FLEX+ identity of"
+
+
 def fail(message):
     print(f"error: {message}", file=sys.stderr)
     sys.exit(1)
@@ -55,17 +58,34 @@ def block(key, text):
 
 
 def without_flexplus_entries(lines):
-    """Drop every top-level flexplus_* entry, with the indented lines that belong to it."""
+    """Drop every top-level flexplus_* entry, with the indented lines that belong to it, and the
+    comment this script put above them."""
     kept, skipping = [], False
     for line in lines:
         top_level = line and not line[0].isspace()
         if top_level:
-            skipping = line.split(":", 1)[0].strip() in KEYS
+            skipping = line.split(":", 1)[0].strip() in KEYS or line.startswith(HEADING)
         if not skipping:
             kept.append(line)
     while kept and not kept[-1].strip():
         kept.pop()
     return kept
+
+
+def write_identity(secrets, thing_name, endpoint, root_ca, certificate, private_key):
+    """Set the four flexplus_* entries in the secrets file, from the endpoint and three PEM texts.
+    Every other entry stays as it is. The file is readable for its owner only from the start."""
+    existing = secrets.read_text(encoding="utf-8").splitlines() if secrets.is_file() else []
+    lines = without_flexplus_entries(existing)
+    lines += ["", f"{HEADING} {thing_name}, written by bundle-to-secrets.py. Keep this file private."]
+    lines += [f'flexplus_endpoint: "{endpoint}"']
+    lines += block("flexplus_root_ca", root_ca.strip())
+    lines += block("flexplus_certificate", certificate.strip())
+    lines += block("flexplus_private_key", private_key.strip())
+    with open(os.open(secrets, os.O_WRONLY | os.O_CREAT, 0o600), "w", encoding="utf-8") as file:
+        os.chmod(secrets, 0o600)
+        file.truncate()
+        file.write("\n".join(lines) + "\n")
 
 
 def substitution_thing_name():
@@ -94,16 +114,7 @@ def main():
     certificate = read_pem(bundle / "certificate.pem", "CERTIFICATE")
     private_key = read_pem(bundle / "private-key.pem", "PRIVATE KEY")
 
-    existing = secrets.read_text().splitlines() if secrets.is_file() else []
-    lines = without_flexplus_entries(existing)
-    lines += ["", f"# The FLEX+ identity of {thing_name}, written by bundle-to-secrets.py. Keep this file private."]
-    lines += [f'flexplus_endpoint: "{endpoint}"']
-    lines += block("flexplus_root_ca", root_ca)
-    lines += block("flexplus_certificate", certificate)
-    lines += block("flexplus_private_key", private_key)
-
-    secrets.write_text("\n".join(lines) + "\n")
-    os.chmod(secrets, 0o600)
+    write_identity(secrets, thing_name, endpoint, root_ca, certificate, private_key)
     print(f"Wrote the identity of {thing_name} into {secrets}")
 
     configured = substitution_thing_name()
