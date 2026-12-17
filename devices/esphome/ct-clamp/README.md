@@ -26,6 +26,7 @@ You test it in two stages, so a mistake shows up where it is cheap:
 | [`packages/connect-local.yaml`](packages/connect-local.yaml) | The broker on your computer: plain MQTT, port 1883 |
 | [`packages/connect-flexplus.yaml`](packages/connect-flexplus.yaml) | FLEX+'s broker: MQTT over TLS, port 8883, with the board's certificate |
 | [`secrets.example.yaml`](secrets.example.yaml) | The layout of `secrets.yaml`, which holds the passwords and, later, the key |
+| [`find-device-id.py`](find-device-id.py) | Shows the board plugged in over USB and suggests a unique device id, from its MAC address |
 | [`bundle-to-secrets.py`](bundle-to-secrets.py) | Writes the bundle FLEX+ issues into `secrets.yaml` |
 | [`test/`](test/run.sh) | Runs `flexplus_profile.h` on your computer and checks every message it sends against the profile, without a board. `test/run.sh`, after one build of the board |
 
@@ -76,14 +77,57 @@ device id and certificate: one board is one MQTT connection, which is one device
 
 ## 2. Prepare the folder
 
-1. Copy this folder somewhere of your own, outside this repository, for example
-   `~/esphome/flexplus-ct/`. The key will end up next to it, and it does not belong in a
-   repository.
+1. Copy the folder `devices/esphome/ct-clamp` of this repository, the one this manual is in, to a
+   place of your own outside the repository. The key will end up in the copy, and it does not
+   belong in a repository. Without a copy of the repository yet, get one first:
 
-2. Pick the board's **device id**: the name FLEX+ will know it by, the MQTT client id and the
-   first part of every topic. 1 to 128 characters from `A-Z a-z 0-9 : _ -`, for example
-   `esp32-ct-a1b2c3` with the last six characters of the board's MAC address, which ESPHome
-   prints when it starts. Set it in `flexplus-ct.yaml`:
+    ```sh
+    git clone https://github.com/resourcefully-dev/flexplus-ems-devices.git
+    ```
+
+    Then, from the folder that holds `flexplus-ems-devices`:
+
+    ```sh
+    mkdir -p ~/esphome
+    cp -R flexplus-ems-devices/devices/esphome/ct-clamp ~/esphome/flexplus-ct
+    cd ~/esphome/flexplus-ct
+    ```
+
+    From here on you work in `~/esphome/flexplus-ct`: every file you edit and every `esphome`
+    command below is in that copy.
+
+2. Choose the board's **device id**, `thing_name` in `flexplus-ct.yaml`: the name FLEX+ will know
+   it by, the MQTT client id and the first part of every topic. **It can be any name you like**,
+   of up to 31 lowercase letters, digits and hyphens, as long as no other device has it. FLEX+
+   itself allows longer ids and more characters, but ESPHome does not: the id is also the board's
+   name on your network (`<device id>.local`), the name of its hotspot and, as
+   `FLEX+ <device id>`, its name in Home Assistant if you add it there.
+
+    We recommend the id this script suggests, because it is different for every board. Plug the
+    board in over USB and run:
+
+    ```sh
+    python3 find-device-id.py
+    ```
+
+    It shows what board you have, checks that its chip is the one `flexplus-ct.yaml` is made for,
+    and suggests an id that ends in the last six characters of the board's MAC address:
+
+    ```
+    Your board
+
+      🔌 Port         /dev/cu.usbserial-0001
+      🧠 Chip         ESP32-D0WD (revision v1.0)
+      📡 Features     Wi-Fi, BT, Dual Core + LP Core, 240MHz, Vref calibration in
+                      eFuse, Coding Scheme None
+      💎 Crystal      40MHz
+      📇 MAC address  24:6f:28:a1:b2:c3
+      🆔 Device id    esp32-ct-a1b2c3
+
+    ✅ This chip is the one flexplus-ct.yaml is made for.
+    ```
+
+    Set that id, or your own, in `flexplus-ct.yaml`:
 
     ```yaml
     substitutions:
@@ -91,15 +135,31 @@ device id and certificate: one board is one MQTT connection, which is one device
     ```
 
     Use the same id from the first test on: the topics on your computer are then the topics
-    FLEX+ will see.
+    FLEX+ will see. In step 4 you register the board in FLEX+ under exactly this id.
+
+    When the script cannot read the board, check that the computer sees it. `ls /dev/cu.*` on a
+    Mac, or `ls /dev/ttyUSB* /dev/ttyACM*` on Linux, has to list at least one more port with the
+    board plugged in than without it. If it does not, try another USB cable, as some only charge,
+    and then the driver for the board's USB chip (see [What you need](#what-you-need)). With more
+    than one board plugged in, give the port: `python3 find-device-id.py /dev/cu.usbserial-0001`.
 
 3. Set `mains_voltage` (230 in most of Europe), and list your clamps under `packages`: one
    `clamp_` entry per clamp, with its `phase` and its `adc_pin`. Uncomment the entries for a
    second and a third clamp.
 
-4. Copy `secrets.example.yaml` to `secrets.yaml` and fill it in: your Wi-Fi, a hotspot password,
-   an API key from `openssl rand -base64 32`, an update password, and under `local_broker` the
-   address of the computer you test from (`ipconfig getifaddr en0` on a Mac).
+4. Copy `secrets.example.yaml` to `secrets.yaml` and fill it in:
+
+    | Entry | What to put | Needed |
+    |---|---|---|
+    | `wifi_ssid`, `wifi_password` | The Wi-Fi network the board joins | Yes |
+    | `ap_password` | A password of your own, at least 8 characters, for the hotspot the board opens when it cannot reach that network | Yes |
+    | `local_broker` | The address of the computer you test from (`ipconfig getifaddr en0` on a Mac) | For step 3 |
+    | `api_encryption_key` | A key from `openssl rand -base64 32` | Optional: for Home Assistant, and the board's log over Wi-Fi |
+    | `ota_password` | A password of your own | Optional: for new firmware over Wi-Fi |
+
+    FLEX+ uses neither of the two optional ones. To do without one, delete its block, `api:` or
+    `ota:`, from `flexplus-ct.yaml`: while the block is there, ESPHome stops on the missing
+    entry. Without `ota:` you always flash over USB, and without `api:` you read the log over USB.
 
 5. Check the configuration:
 
@@ -296,7 +356,7 @@ show up here.
       connection: !include packages/connect-flexplus.yaml
     ```
 
-3. **Flash it**, over USB or, now that the board runs ESPHome, over Wi-Fi:
+3. **Flash it**, over USB or, if you kept the `ota:` block, over Wi-Fi:
 
     ```sh
     esphome run flexplus-ct.yaml
