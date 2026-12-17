@@ -1,0 +1,40 @@
+# OPTIONAL: a relay FLEX+ may switch, which makes the board a meter with one switch (switch id 0).
+# Include it once, with the vars relay_pin and relay_inverted, as in flexplus-ct.yaml. See "Wire
+# the relay" in README.md.
+#
+# The relay on is "reduced": it takes the load off. Off is normal operation, so the load runs
+# while the board is off, starting or restarting.
+
+defaults:
+  # "true" for a relay board that switches on when its input is low.
+  relay_inverted: "false"
+
+switch:
+  - platform: gpio
+    id: flexplus_relay
+    name: Relay
+    pin:
+      number: ${relay_pin}
+      inverted: ${relay_inverted}
+    # Off at every start, whatever it was before.
+    restore_mode: ALWAYS_OFF
+    # flexplus_profile.h hears of every change. It ends the reduction when anything but FLEX+'s
+    # rules turns the relay off, and turns it off again when anything but a reduce turned it on.
+    on_turn_on:
+      then:
+        - lambda: "flexplus::meter.switch_changed(true);"
+    on_turn_off:
+      then:
+        - lambda: "flexplus::meter.switch_changed(false);"
+
+esphome:
+  on_boot:
+    then:
+      - lambda: |-
+          flexplus::meter.set_switch([](bool on) {
+            if (on) {
+              id(flexplus_relay).turn_on();
+            } else {
+              id(flexplus_relay).turn_off();
+            }
+          });

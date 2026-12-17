@@ -1,8 +1,10 @@
 // The FLEX+ MQTT profile, version 1, for an ESPHome board with one to three CT clamps.
 //
-// The board is a meter without a switch (spec/meters-and-switches.md, "A device without a
-// switch"). It reports energy counters and average power on a fixed clock, serves the live view
-// and answers every command. The YAML only feeds it clamp readings and passes it MQTT events:
+// The board is a meter. It reports energy counters and average power on a fixed clock, serves the
+// live view and answers every command. With a relay it is a meter with one switch, switch_id 0:
+// it carries out reduce and release within the rules FLEX+ sent, and releases on its own by the
+// fallback rules of spec/meters-and-switches.md. Without one it answers as "A device without a
+// switch" there says. The YAML feeds it clamp readings and passes it MQTT and relay events:
 //
 //   flexplus::meter.begin("<thing>", id(sntp_time));   on boot
 //   flexplus::meter.sample(<phase>, <amps>, <volts>);  on every clamp reading
@@ -11,16 +13,24 @@
 //   flexplus::meter.tick();                            every second
 //   flexplus::meter.live_tick();                       every two seconds
 //   flexplus::meter.save();                            on shutdown
+//   flexplus::meter.set_switch(<function>);            on boot, with a relay: how to turn it on/off
+//   flexplus::meter.switch_changed(<on>);              whenever the relay turned on or off
+//
+// The relay on is "reduced". It is off at every start, and off again whenever anything but a
+// reduce turns it on.
 //
 // A CT clamp measures the size of the current and not its direction, so the board counts every
 // watt as import and its export counter stays 0. Power is the current times a nominal voltage.
 
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <string>
+#include <utility>
 
 #include "esphome/components/json/json_util.h"
 #include "esphome/components/mqtt/mqtt_client.h"
@@ -42,9 +52,38 @@ static const uint32_t SAMPLE_GAP_MAX_MS = 30000;
 // A clamp reading older than this is not shown in the live view.
 static const uint32_t LIVE_MAX_AGE_MS = 10000;
 static const size_t ID_MAX_LEN = 64;
+static const int64_t DAY_SECONDS = 86400;
+// While reduced, the daily count and the end so far are written at least this often.
+static const int64_t DAY_SAVE_SECONDS = 60;
+
+// The five relay rules in the order the profile checks them, with the ceilings the board holds
+// itself: only new firmware changes them, so FLEX+ cannot cut a circuit without limit.
+// min_gap_minutes has no ceiling in the profile; this one is what the board can store.
+enum RuleIndex { MAX_REDUCE, MIN_GAP, DAILY_CAP, HEARTBEAT_TIMEOUT, SWITCH_ID, RULE_COUNT };
+struct RuleBounds {
+  const char *name;
+  int32_t min;
+  int32_t max;
+};
+static const RuleBounds RULES[RULE_COUNT] = {
+    {"max_reduce_minutes", 1, 120},       {"min_gap_minutes", 5, INT32_MAX}, {"daily_cap_minutes", 1, 480},
+    {"heartbeat_timeout_minutes", 2, 15}, {"switch_id", 0, 0},
+};
 
 struct StoredEnergy {
   double import_wh[PHASES];
+};
+
+struct StoredRules {
+  int32_t value[RULE_COUNT];
+};
+
+// The UTC day as days since 1970, the seconds reduced in it, and the end of the last reduction in
+// unix seconds: while reduced, the time of the write.
+struct StoredDay {
+  int64_t day;
+  int64_t seconds;
+  int64_t end;
 };
 
 class Meter {
@@ -60,6 +99,9 @@ class Meter {
         esphome::global_preferences->make_preference<uint32_t>(esphome::fnv1_hash("flexplus_interval"), true);
     this->pref_energy_ =
         esphome::global_preferences->make_preference<StoredEnergy>(esphome::fnv1_hash("flexplus_energy"), true);
+    this->pref_rules_ =
+        esphome::global_preferences->make_preference<StoredRules>(esphome::fnv1_hash("flexplus_rules"), true);
+    this->pref_day_ = esphome::global_preferences->make_preference<StoredDay>(esphome::fnv1_hash("flexplus_day"), true);
 
     uint32_t interval = 0;
     if (this->pref_interval_.load(&interval) && interval_allowed(interval)) {
@@ -72,9 +114,43 @@ class Meter {
           this->phases_[i].import_wh = energy.import_wh[i];
       }
     }
+    StoredRules rules{};
+    if (this->pref_rules_.load(&rules)) {
+      this->rules_held_ = true;
+      for (int i = 0; i < RULE_COUNT; i++)
+        this->rules_held_ = this->rules_held_ && in_range(i, rules.value[i]);
+      if (this->rules_held_)
+        this->rules_ = rules;
+    }
+    // A reduction the board stopped in ended at its last write. accrue() zeroes an earlier day's count.
+    StoredDay day{};
+    if (this->pref_day_.load(&day) && day.day >= 0 && day.seconds >= 0 && day.end >= 0) {
+      this->used_day_ = day.day;
+      this->used_ = day.seconds;
+      this->last_release_ = day.end;
+    }
     this->start_pending_ = true;
     ESP_LOGI(TAG, "Thing %s, reporting interval %s", thing.c_str(),
              this->interval_ ? std::to_string(this->interval_).c_str() : "none yet");
+  }
+
+  // The relay, as a function that turns it on (true, reduced) or off. Without it the board is a
+  // meter without a switch. The order of this and begin() does not matter.
+  void set_switch(std::function<void(bool)> set_relay) {
+    this->set_relay_ = std::move(set_relay);
+    this->set_relay_(false);
+  }
+
+  // The relay turned on or off, by this class or by anything else: Home Assistant, an automation.
+  void switch_changed(bool on) {
+    if (!this->set_relay_ || on == this->reduced_)
+      return;  // As this class left it.
+    if (on) {
+      ESP_LOGW(TAG, "Relay turned on without a reduce: turning it off");
+      this->set_relay_(false);
+    } else {
+      this->release("switch_off");
+    }
   }
 
   // One clamp reading: the RMS current in A, and the nominal voltage that turns it into W.
@@ -113,9 +189,9 @@ class Meter {
 
   void on_connect() {
     if (this->start_pending_) {
-      // Start: a meter without rules says no_rules, and no_config as well without an interval.
+      // Start: boot with valid rules, no_rules without, and no_config as well without an interval.
       this->start_pending_ = false;
-      this->publish_state("no_rules");
+      this->publish_state(this->has_rules() ? "boot" : "no_rules");
       if (this->interval_ == 0)
         this->publish_state("no_config");
       return;
@@ -151,25 +227,29 @@ class Meter {
       type = cmd["type"].as<std::string>();
 
     if (type == "heartbeat") {
-      // Nothing to keep alive without a switch. Only a malformed heartbeat gets an answer.
-      if (!cmd["ts"].is<double>())
-        this->publish_state("bad_command", id);
+      this->handle_heartbeat(cmd, id);
     } else if (type == "config") {
       this->handle_config(cmd, id);
     } else if (type == "rules") {
       this->handle_rules(cmd, id);
     } else if (type == "watch") {
       this->handle_watch(cmd, id);
-    } else if (type == "reduce" || type == "release") {
+    } else if ((type == "reduce" || type == "release") && !this->has_rules()) {
       this->publish_state("no_rules", id);
+    } else if (type == "reduce") {
+      this->handle_reduce(cmd, id);
+    } else if (type == "release") {
+      this->release("release", id);
     } else {
       // setpoint and stop are a battery's; anything else is not a command.
       this->publish_state("bad_command", id);
     }
   }
 
-  // Every second: take a report when the clock reaches a multiple of the reporting interval.
+  // Every second: release the relay when a fallback rule holds, then take a report when the clock
+  // reaches a multiple of the reporting interval.
   void tick() {
+    this->check_switch();
     if (!this->synced() || this->interval_ == 0)
       return;
     int64_t now = this->now();
@@ -228,8 +308,13 @@ class Meter {
     this->publish(this->topic_live_, payload, 0, false);
   }
 
-  // Store the energy counters now, so a restart does not lose them.
+  // Store the energy counters now, and a running reduction, so a restart does not lose them.
   void save() {
+    if (this->reduced_ && this->synced()) {
+      int64_t t = this->now();
+      this->accrue(t);
+      this->save_day(t);
+    }
     StoredEnergy energy{};
     for (int i = 0; i < PHASES; i++)
       energy.import_wh[i] = this->phases_[i].import_wh;
@@ -265,6 +350,8 @@ class Meter {
     return true;
   }
 
+  static bool in_range(int rule, double value) { return value >= RULES[rule].min && value <= RULES[rule].max; }
+
   static double round_to(double value, double per_unit) { return std::round(value * per_unit) / per_unit; }
 
   bool synced() const { return this->clock_ != nullptr && this->clock_->now().is_valid(); }
@@ -293,29 +380,148 @@ class Meter {
     this->publish_state("config", id);
   }
 
-  void handle_rules(JsonObject cmd, const std::string &id) {
-    struct Rule {
-      const char *name;
-      double min;
-      double max;  // < 0: no upper bound
-    };
-    static const Rule RULES[] = {
-        {"max_reduce_minutes", 1, 120},     {"min_gap_minutes", 5, -1}, {"daily_cap_minutes", 1, 480},
-        {"heartbeat_timeout_minutes", 2, 15}, {"switch_id", 0, -1},
-    };
-    for (const Rule &r : RULES) {
-      double value;
-      if (!whole(cmd[r.name], value)) {
-        this->publish_state("bad_command", id, r.name);
-        return;
-      }
-      if (value < r.min || (r.max >= 0 && value > r.max)) {
-        this->publish_state("rules_above_ceiling", id, r.name);
-        return;
-      }
+  bool has_rules() const { return this->set_relay_ && this->rules_held_; }
+  int64_t rule_seconds(RuleIndex rule) const { return (int64_t) this->rules_.value[rule] * 60; }
+
+  // Count the reduced seconds up to t in t's UTC day.
+  void accrue(int64_t t) {
+    int64_t day = t / DAY_SECONDS;
+    if (day != this->used_day_) {
+      this->used_day_ = day;
+      this->used_ = this->reduced_ ? std::max<int64_t>(0, t - std::max(this->accrued_at_, day * DAY_SECONDS)) : 0;
+    } else if (this->reduced_) {
+      this->used_ += std::max<int64_t>(0, t - this->accrued_at_);
     }
-    // All five are well formed, but this board has no switch for switch_id to name.
-    this->publish_state("rules_above_ceiling", id, "switch_id");
+    this->accrued_at_ = t;
+  }
+
+  // While reduced, end is when the reduction counts as ended if the board stops.
+  void save_day(int64_t end) {
+    this->day_saved_at_ = end;
+    StoredDay day{this->used_day_, this->used_, end};
+    this->pref_day_.save(&day);
+    esphome::global_preferences->sync();
+  }
+
+  bool cap_reached(int64_t t) {
+    this->accrue(t);
+    return this->used_ >= this->rule_seconds(DAILY_CAP);
+  }
+  bool heartbeat_lost(int64_t t) const { return t - this->last_heartbeat_ > this->rule_seconds(HEARTBEAT_TIMEOUT); }
+  bool max_reached(int64_t t) const { return t >= this->reduced_since_ + this->rule_seconds(MAX_REDUCE); }
+
+  // Released, and the reduction ends now. Without a clock it ends at the last synced check.
+  void end_reduction() {
+    bool was_reduced = this->reduced_;
+    int64_t t = this->synced() ? this->now() : this->accrued_at_;
+    if (was_reduced)
+      this->accrue(t);
+    this->reduced_ = false;  // Before the relay moves, so switch_changed() knows who did it.
+    this->set_relay_(false);
+    if (was_reduced) {
+      this->last_release_ = t;
+      this->save_day(t);
+    }
+  }
+
+  void release(const char *reason, const std::string &id = "") {
+    this->end_reduction();
+    this->publish_state(reason, id);
+  }
+
+  // The fallback rule that releases at t, or nullptr. When several hold, the profile sets the order.
+  const char *release_reason() {
+    if (!this->synced())
+      return "time_not_synced";
+    int64_t t = this->now();
+    if (this->heartbeat_lost(t))
+      return "heartbeat_timeout";
+    if (this->max_reached(t))
+      return "max_duration";
+    if (this->cap_reached(t))
+      return "daily_cap";
+    return t >= this->until_ ? "until_passed" : nullptr;
+  }
+
+  void check_switch() {
+    if (!this->reduced_)
+      return;
+    const char *reason = this->release_reason();
+    if (reason != nullptr) {
+      this->release(reason);
+      return;
+    }
+    // No rule released, so cap_reached() counted up to now.
+    int64_t since_save = this->accrued_at_ - this->day_saved_at_;
+    if (since_save >= DAY_SAVE_SECONDS || since_save < 0)
+      this->save_day(this->accrued_at_);
+  }
+
+  void handle_heartbeat(JsonObject cmd, const std::string &id) {
+    if (!cmd["ts"].is<double>()) {
+      this->publish_state("bad_command", id);
+    } else if (this->synced()) {
+      // Never later than the board's own clock, so a replayed or early heartbeat buys nothing.
+      this->last_heartbeat_ = std::max(this->last_heartbeat_, std::min(cmd["ts"].as<double>(), (double) this->now()));
+    }
+  }
+
+  // Why a reduce is refused, or nullptr. The order is the profile's.
+  const char *rejection(JsonObject cmd) {
+    if (!this->synced())
+      return "time_not_synced";
+    int64_t t = this->now();
+    if (!cmd["until"].is<double>() || cmd["until"].as<double>() <= t)
+      return "bad_until";
+    if (this->heartbeat_lost(t))
+      return "no_heartbeat";
+    if (this->reduced_ && this->max_reached(t))
+      return "max_duration";
+    if (!this->reduced_ && t - this->last_release_ < this->rule_seconds(MIN_GAP))
+      return "min_gap";
+    return this->cap_reached(t) ? "daily_cap" : nullptr;
+  }
+
+  void handle_reduce(JsonObject cmd, const std::string &id) {
+    const char *reason = this->rejection(cmd);
+    if (reason != nullptr) {
+      this->publish_state(reason, id);
+      return;
+    }
+    this->until_ = cmd["until"].as<double>();
+    if (!this->reduced_) {
+      int64_t t = this->accrued_at_;  // rejection() counted up to now.
+      this->reduced_ = true;
+      this->reduced_since_ = t;
+      // Written before the relay moves: if the board resets on it, the gap and the count hold.
+      this->save_day(t);
+    }
+    this->set_relay_(true);
+    this->publish_state("reduce", id);
+  }
+
+  void handle_rules(JsonObject cmd, const std::string &id) {
+    StoredRules next{};
+    for (int i = 0; i < RULE_COUNT; i++) {
+      const char *name = RULES[i].name;
+      double value;
+      if (!whole(cmd[name], value)) {
+        this->publish_state("bad_command", id, name);
+        return;
+      }
+      // Without a relay, no switch_id names a switch the board has.
+      if (!in_range(i, value) || (i == SWITCH_ID && !this->set_relay_)) {
+        this->publish_state("rules_above_ceiling", id, name);
+        return;
+      }
+      next.value[i] = (int32_t) value;
+    }
+    // A running reduction goes on; one the new rules forbid ends at the next check.
+    this->rules_ = next;
+    this->rules_held_ = true;
+    this->pref_rules_.save(&next);
+    esphome::global_preferences->sync();
+    this->publish_state("rules", id);
   }
 
   void handle_watch(JsonObject cmd, const std::string &id) {
@@ -384,7 +590,7 @@ class Meter {
     int64_t ts = synced ? this->now() : 0;
     std::string payload = esphome::json::build_json([&](JsonObject root) {
       root["v"] = 1;
-      root["reduced"] = false;
+      root["reduced"] = this->reduced_;
       root["reason"] = reason;
       if (synced)
         root["ts"] = ts;
@@ -394,6 +600,11 @@ class Meter {
         root["id"] = id;
       if (field != nullptr)
         root["field"] = field;
+      if (std::strcmp(reason, "rules") == 0) {
+        JsonObject rules = root["rules"].to<JsonObject>();
+        for (int i = 0; i < RULE_COUNT; i++)
+          rules[RULES[i].name] = this->rules_.value[i];
+      }
     });
     this->last_state_ = payload;
     this->publish(this->topic_state_, payload, 1, true);
@@ -411,6 +622,8 @@ class Meter {
   esphome::time::RealTimeClock *clock_{nullptr};
   esphome::ESPPreferenceObject pref_interval_;
   esphome::ESPPreferenceObject pref_energy_;
+  esphome::ESPPreferenceObject pref_rules_;
+  esphome::ESPPreferenceObject pref_day_;
 
   Phase phases_[PHASES];
   uint32_t interval_{0};  // 0: none held
@@ -423,6 +636,20 @@ class Meter {
   int64_t watch_end_{0};
   bool start_pending_{false};
   std::string last_state_;
+
+  // The switch. Every time is the board's clock, in unix seconds.
+  std::function<void(bool)> set_relay_;  // empty: no switch
+  bool rules_held_{false};
+  StoredRules rules_{};
+  bool reduced_{false};
+  int64_t reduced_since_{0};
+  double until_{0};
+  int64_t last_release_{0};
+  double last_heartbeat_{0};  // 0: none held
+  int64_t used_day_{-1};
+  int64_t used_{0};        // reduced seconds in used_day_, up to accrued_at_
+  int64_t accrued_at_{0};  // while reduced, the last synced check
+  int64_t day_saved_at_{0};
 };
 
 inline Meter meter;

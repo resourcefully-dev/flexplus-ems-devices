@@ -1,4 +1,5 @@
-# An ESP32 with one to three CT clamps, reporting to FLEX+ as a meter without a switch.
+# An ESP32 with one to three CT clamps, reporting to FLEX+ as a meter, with or without one relay
+# that FLEX+ may switch.
 # The manual is README.md in this folder. The lines to change are marked "EDIT", and the ones
 # you can do without "OPTIONAL": put a # in front of such a line to leave it out.
 
@@ -51,3 +52,12 @@ packages:
   #   vars:
   #     phase: "3"
   #     adc_pin: GPIO35
+
+  # OPTIONAL: a relay that FLEX+ may switch. The relay on takes the load off. relay_pin is the pin
+  # its input is on; GPIO16 to GPIO19, 21 to 23, 25 to 27, 32 and 33 are safe, if no clamp uses
+  # it. relay_inverted is "true" for a relay board that switches on when its input is low.
+  # relay: !include
+  #   file: packages/switch.yaml
+  #   vars:
+  #     relay_pin: GPIO26
+  #     relay_inverted: "false"
