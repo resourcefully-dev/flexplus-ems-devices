@@ -95,6 +95,7 @@ you can go on by hand in it with the commands of the manual.
 | "This page has no access to the wizard" | The wizard was started again. Use the address it printed last |
 | Port 1883 is taken | Another broker runs on this computer. The message names it. If Homebrew started it: `brew services stop mosquitto` |
 | The board is flashed and no message arrives | Choose "Show the board's log". The board and the computer have to be on the same network, and the computer's firewall has to let `mosquitto` in. Check the address of step 5 |
+| A test of step 5 gets a cross | The page says why. A late report often means that the board's clock is not set: it needs a time server, so a network with internet |
 | The board does not answer a reduction with `reduce` | The page shows the reason. `min_gap` means that the last one ended less than five minutes ago |
 
 For anything on the board itself, see

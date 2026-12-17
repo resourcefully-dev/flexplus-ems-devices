@@ -22,6 +22,8 @@ HEARTBEAT_SECONDS = 60
 INTERVAL = 60  # the shortest the profile allows
 WATCH_SECONDS = 20
 REDUCE_SECONDS = 60
+ANSWER_SECONDS = 15  # a board that has not answered a command by then will not
+REPORT_SECONDS = INTERVAL + 30  # the longest wait for the next report, with some room
 RULES = {
     "max_reduce_minutes": 30,
     "min_gap_minutes": 5,
@@ -126,6 +128,7 @@ class LocalBroker:
         self.messages, self.dropped = [], 0
         self.asked, self.count = {}, 0
         self.reports, self.power, self.live, self.reduced, self.rules_held = 0, False, None, False, False
+        self.clock, self.progress = None, 0  # whether the board knows the time; when a report was last due
 
     def running(self):
         return bool(self.broker and self.broker.state == "running" and not self.broker.wanted)
@@ -218,19 +221,31 @@ class LocalBroker:
     def _read(self, kind, message):
         if kind == "state":
             self.reduced = message.get("reduced") is True
+            self.clock = message.get("ts") is not None
             for name, asked in self.asked.items():
                 if asked["id"] == message.get("id"):
                     asked["answer"] = message.get("reason")
+                    self.progress = time.monotonic() if name == "interval" else self.progress
                     if name == "rules" and message.get("reason") == "rules":
                         self.rules_held = True
         elif kind == "telemetry" and self._answered("interval", "config"):
             self.reports += 1
+            self.progress = time.monotonic()
             self.power = self.power or (self.reports > 1 and number(message.get("power_w")))
         elif kind == "live" and "live" in self.asked:
             self.live = message
 
     def _answered(self, name, reason):
         return self.asked.get(name, {}).get("answer") == reason
+
+    def late(self):
+        """What should have come by now and has not: names of commands, and "reports"."""
+        now = time.monotonic()
+        late = [name for name, asked in self.asked.items()
+                if not asked["answer"] and not (name == "live" and self.live) and now - asked["at"] > ANSWER_SECONDS]
+        if self._answered("interval", "config") and not (self.reports >= 2 and self.power) and now - self.progress > REPORT_SECONDS:
+            late.append("reports")
+        return late
 
     def result(self):
         """What the page shows of the test, and whether it passed."""
@@ -244,6 +259,8 @@ class LocalBroker:
                 "power": self.power,
                 "live": self.live,
                 "reduced": self.reduced,
+                "late": self.late(),
+                "clock": self.clock,
                 "problems": sum(bool(message["problems"]) for message in self.messages),
                 "heard": any(message["from"] == "board" for message in self.messages),
                 "passed": bool(interval and self.reports >= 2 and self.power and self.live),
@@ -283,7 +300,7 @@ class LocalBroker:
                 raise UserError("Start the local broker first.", status=409)
             self.count += 1
             command_id = f"wizard-{name}-{self.count}"
-            self.asked[name] = {"id": command_id, "answer": None}
+            self.asked[name] = {"id": command_id, "answer": None, "at": time.monotonic()}
             if name == "interval":
                 self.reports, self.power = 0, False
             elif name == "live":
