@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest import mock
 
 import common  # noqa: F401
 import broker
@@ -85,6 +86,28 @@ class Session(unittest.TestCase):
         self.say("live", LIVE)
         self.assertEqual(self.passed, [ID])
         self.assertEqual(self.local.result()["problems"], 0)
+
+    def test_late(self):
+        with mock.patch("broker.time.monotonic") as clock:
+            clock.return_value = 1000
+            self.local.ask("interval")
+            self.local.ask("live")
+            self.assertEqual(self.local.result()["late"], [])
+            clock.return_value += broker.ANSWER_SECONDS + 1
+            self.assertEqual(self.local.result()["late"], ["interval", "live"])
+            self.say("live", LIVE)
+            self.local.ask("interval")
+            self.answer("config")
+            self.assertEqual(self.local.result()["late"], [])
+            clock.return_value += broker.REPORT_SECONDS - 1
+            self.say("telemetry", FIRST)
+            clock.return_value += broker.REPORT_SECONDS - 1
+            self.assertEqual(self.local.result()["late"], [])
+            clock.return_value += 2
+            self.assertEqual(self.local.result()["late"], ["reports"])
+            self.assertTrue(self.local.result()["clock"])
+            self.say("telemetry", TELEMETRY)
+            self.assertEqual(self.local.result()["late"], [])
 
     def test_another_answer_does_not_count(self):
         self.local.ask("interval")

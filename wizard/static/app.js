@@ -568,43 +568,58 @@ function check() {
 
   // 5.5 FLEX+'s part
   const live = h("div", { class: "live", hidden: true });
-  const list = h("ul", { class: "plain" });
-  const ask = (name) => doing(parts.play.problem, async () => { test = await ours("command", { name }); paint(); });
+  const reportList = h("ul", { class: "plain" });
+  const liveList = h("ul", { class: "plain" });
+  const relayList = h("ul", { class: "plain" });
+  const askProblem = h("div", {});
+  askProblem.after_ = () => paint();
+  const ask = (name) => doing(askProblem, async () => { test = await ours("command", { name }); paint(); });
   const intro = [
     ...title("Check", "The board first talks to a broker on this computer, where the wizard plays FLEX+'s part. No FLEX+ account is needed yet."),
     device.connection === "flexplus" && note("warn", h("p", {}, "This board is set for FLEX+. Checking or flashing here sets it back to the broker on this computer. Connect it again in step 6 afterwards.")),
   ];
+  const pointer = note("", h("p", {}));
   const sections = [
     section("config", "1. Check the configuration", h("div", { class: "buttons" }, configButton), configLog),
     section("broker", "2. Start the local broker", brokerForm, h("div", { class: "buttons" }, brokerStop),
       h("p", { class: "soft" }, "It has no password, so use it on a network you trust. If the computer asks whether mosquitto may accept connections, allow it.")),
     section("flash", "3. Flash the board", portChoice(() => paint()), h("p", { class: "soft" }, "The first build takes several minutes."),
       h("div", { class: "buttons" }, flashButton, logButton, stopButton), flashWhy, flashLog, boardLog),
-    section("messages", "4. What the board says", h("p", { class: "soft" }, "Every message on the broker shows up here, checked against the basics of the profile."), messages),
-    section("play", "5. Play FLEX+'s part", h("ul", { class: "plain" }, list), h("div", { class: "buttons" })),
+    section("messages", "4. What the board says", h("p", { class: "soft" }, "Every message on the broker shows up here, checked against the basics of the profile."), messages, pointer),
   ];
-  const playButtons = sections[4].querySelector(".buttons");
-  const relayWarning = note("warn", h("p", {}, "These really switch the relay. Disconnect the contactor, or use a load that may go off."));
-  const relayReason = h("p", { class: "why" }, "This board has no relay. You can add one in step 3.");
-  const relayButtons = h("div", { class: "buttons" });
-  playButtons.after(live, h("h2", {}, "The relay"), device.relay.on ? relayWarning : relayReason, relayButtons);
   const asks = {
     interval: button("Send interval", ask("interval"), { class: "main" }), live: button("Ask for the live view", ask("live"), { class: "main" }),
     rules: button("Send rules", ask("rules")), reduce: button("Reduce for 60 s", ask("reduce")), release: button("Release", ask("release")),
   };
-  playButtons.append(asks.interval, asks.live);
-  relayButtons.append(asks.rules, asks.reduce, asks.release);
-  const relayList = h("ul", { class: "plain" });
-  relayButtons.after(relayList);
+  const subtest = (heading, ...children) => h("div", { class: "subtest" }, h("h3", {}, heading), ...children);
+  sections.push(section("play", "5. Play FLEX+'s part", askProblem,
+    subtest("Test 1: the reports", h("div", { class: "buttons" }, asks.interval), reportList),
+    subtest("Test 2: the live view", h("div", { class: "buttons" }, asks.live), liveList, live),
+    subtest("Test 3: the relay", device.relay.on
+      ? note("warn", h("p", {}, "These really switch the relay. Disconnect the contactor, or use a load that may go off."))
+      : h("p", { class: "soft" }, "Nothing to test: this board has no relay. You can add one in step 3."),
+    device.relay.on && h("div", { class: "buttons" }, asks.rules, asks.reduce, asks.release), relayList)));
 
-  const item = (ok, text) => h("li", {}, tag(ok ? "good" : "", ok ? "✓" : "…"), " ", text);
+  // A line of the checklist: ticked, crossed when the board refused or is late, or open with what to wait for.
+  const NO_ANSWER = "The board did not answer. Is it still connected? Choose \"Show the board's log\" in part 3: it has to say \"Connected\" after [mqtt].";
+  function item(ok, text, name, waiting) {
+    const refused = !ok && answerOf(name);
+    const late = !ok && test && test.late.includes(name);
+    const why = refused || (late && (name === "reports" ? lateReports() : NO_ANSWER));
+    const state = ok ? "ticked" : why ? "crossed" : "";
+    return h("li", { class: `item ${state}` },
+      h("span", { class: "box", role: "img", "aria-label": { ticked: "Done", crossed: "Failed" }[state] || "Not done yet" }, { ticked: "✓", crossed: "✕" }[state] || ""),
+      h("span", {}, text, why ? h("span", { class: "error" }, why) : !ok && waiting && h("span", { class: "hint" }, waiting)));
+  }
+  const lateReports = () => (test.reports ? "The second report is late. " : "No report came. ") + (test.clock === false
+    ? "The board's clock is not set, and it sends no readings without it. It needs a time server, so a network with internet."
+    : "Is the board still connected? Choose \"Show the board's log\" in part 3, then Send interval again.");
   const REASONS = {
-    rules: "stored by the board", reduce: "accepted, until 60 seconds from then", release: "done",
     min_gap: "min_gap: the rules ask for 5 minutes between two reductions", no_heartbeat: "no_heartbeat: the board heard no heartbeat lately",
     time_not_synced: "time_not_synced: the board's clock is not set yet. It needs a time server, so a network with internet",
     no_rules: "no_rules: send the rules first", rules_above_ceiling: "rules_above_ceiling: was the board flashed after the relay was added?",
   };
-  const answerOf = (name) => test && name in test.answers ? (test.answers[name] ? REASONS[test.answers[name]] || test.answers[name] : "no answer yet") : null;
+  const answerOf = (name) => test && test.answers[name] ? REASONS[test.answers[name]] || test.answers[name] : null;
 
   const forward = button("Continue", async () => {
     if (!device.done.local) device = await ours("skip", {});
@@ -636,13 +651,24 @@ function check() {
     brokerStop.parentNode.hidden = !on;
     for (const [name, node] of Object.entries(asks)) {
       const relay = !["interval", "live"].includes(name);
-      node.disabled = !on || !test.heard || (relay && !device.relay.on) || (["reduce", "release"].includes(name) && test.answers.rules !== "rules");
+      node.disabled = !on || (relay && !device.relay.on) || (["reduce", "release"].includes(name) && test.answers.rules !== "rules");
     }
+    const seen = test || { answers: {}, reports: 0 };
+    reportList.replaceChildren(
+      item(seen.interval, "The board confirms the interval", "interval"),
+      item(seen.reports >= 2 && seen.power, `Two reports arrive by themselves after that (${Math.min(seen.reports, 2)} of 2)`, "reports",
+        seen.interval && (seen.reports ? "Wait 1 minute for the second report" : "Wait up to 1 minute for the first report")));
+    liveList.replaceChildren(
+      item(seen.live, "The live view arrives", "live"));
+    relayList.replaceChildren(...(device.relay.on ? [
+      item(seen.answers.rules === "rules", "The board stores the rules", "rules"),
+      item(seen.answers.reduce === "reduce", "The board accepts the reduction, and the relay turns on", "reduce"),
+      item(seen.answers.release === "release", "The board confirms the release, and the relay turns off", "release"),
+      seen.answers.rules && h("li", {}, tag(seen.reduced ? "busy" : "", seen.reduced ? "The relay is on now" : "The relay is off now")),
+    ].filter(Boolean) : []));
+    pointer.hidden = !on || !test.heard || test.interval;
+    pointer.firstChild.textContent = "The board is connected, and waits to hear how often to report. It sends no readings until then: go on to part 5 and choose Send interval.";
     if (test) {
-      list.replaceChildren(
-        item(test.interval, "The board confirms the interval" + (!test.interval && answerOf("interval") ? `: ${answerOf("interval")}` : "")),
-        item(test.reports >= 2 && test.power, `Two reports, the second with power (${Math.min(test.reports, 2)} of 2). They come on the whole minute`),
-        item(test.live, "The live view"));
       live.hidden = !test.live;
       if (test.live) {
         const box = (name, watts, amps) => h("div", {}, name, h("strong", {}, `${watts} W`), amps === undefined ? "" : `${amps} A`);
@@ -650,8 +676,6 @@ function check() {
           test.live[`power_w_l${n + 1}`] === undefined ? h("div", {}, clamp.name || `L${n + 1}`, h("strong", {}, "No reading"))
             : box(clamp.name ? `${clamp.name} (L${n + 1})` : `L${n + 1}`, test.live[`power_w_l${n + 1}`], test.live[`current_a_l${n + 1}`])));
       }
-      relayList.replaceChildren(...(device.relay.on ? [["rules", "Rules"], ["reduce", "Reduce"], ["release", "Release"]].filter(([name]) => answerOf(name))
-        .map(([name, text]) => h("li", {}, `${text}: ${answerOf(name)}`)).concat(answerOf("rules") ? h("li", {}, tag(test.reduced ? "busy" : "", test.reduced ? "The relay is on (reduced)" : "The relay is off")) : []) : []));
     }
     forward.textContent = done.local ? "Continue" : "Continue anyway";
     forward.disabled = busy;

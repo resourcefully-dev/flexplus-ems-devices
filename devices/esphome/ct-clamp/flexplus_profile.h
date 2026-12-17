@@ -191,24 +191,13 @@ class Meter {
     return this->phases_[phase - 1].watts;
   }
 
-  void on_connect() {
-    if (this->start_pending_) {
-      // Start: boot with valid rules, no_rules without, and no_config as well without an interval.
-      this->start_pending_ = false;
-      this->publish_state(this->has_rules() ? "boot" : "no_rules");
-      if (this->interval_ == 0)
-        this->publish_state("no_config");
-      return;
-    }
-    // After a reconnect the last state goes out again, retained, as it was.
-    if (!this->last_state_.empty()) {
-      ESP_LOGI(TAG, "Reconnected, republishing the last state");
-      this->publish(this->topic_state_, this->last_state_, 1, true);
-    }
-  }
+  // ESPHome runs this just before its client takes messages, and drops what is published here. So
+  // greet() sends what is due, from the next tick or before the answer to a command.
+  void on_connect() { this->greeting_due_ = true; }
 
   void on_command(const std::string &payload) {
     ESP_LOGI(TAG, "<- cmd %s", payload.c_str());
+    this->greet();
     JsonDocument doc = esphome::json::parse_json(payload);
     if (!doc.is<JsonObject>()) {
       this->publish_state("bad_command");
@@ -253,6 +242,7 @@ class Meter {
   // Every second: release the relay when a fallback rule holds, then take a report when the clock
   // reaches a multiple of the reporting interval.
   void tick() {
+    this->greet();
     this->check_switch();
     this->settle_clock();
     if (!this->synced() || this->interval_ == 0)
@@ -624,7 +614,27 @@ class Meter {
     this->save();
   }
 
-  void publish_state(const char *reason, const std::string &id = "", const char *field = nullptr) {
+  // The messages of a new connection, once it is there. Again at the next tick if one did not go.
+  void greet() {
+    if (!this->greeting_due_ || esphome::mqtt::global_mqtt_client == nullptr ||
+        !esphome::mqtt::global_mqtt_client->is_connected())
+      return;
+    bool sent = true;
+    if (this->start_pending_) {
+      // Start: boot with valid rules, no_rules without, and no_config as well without an interval.
+      sent = this->publish_state(this->has_rules() ? "boot" : "no_rules");
+      if (this->interval_ == 0)
+        sent = this->publish_state("no_config") && sent;
+      this->start_pending_ = !sent;
+    } else if (!this->last_state_.empty()) {
+      // After a reconnect the last state goes out again, retained, as it was.
+      ESP_LOGI(TAG, "Reconnected, republishing the last state");
+      sent = this->publish(this->topic_state_, this->last_state_, 1, true);
+    }
+    this->greeting_due_ = !sent;
+  }
+
+  bool publish_state(const char *reason, const std::string &id = "", const char *field = nullptr) {
     // No ts from a clock the message itself calls lost.
     bool synced = this->clock_ok() && std::strcmp(reason, "time_not_synced") != 0;
     int64_t ts = synced ? this->now() : 0;
@@ -647,7 +657,7 @@ class Meter {
       }
     });
     this->last_state_ = payload;
-    this->publish(this->topic_state_, payload, 1, true);
+    return this->publish(this->topic_state_, payload, 1, true);
   }
 
   bool publish(const std::string &topic, const std::string &payload, uint8_t qos, bool retain) {
@@ -675,6 +685,7 @@ class Meter {
   bool prev_phase_active_[PHASES]{};
   int64_t watch_end_{0};
   bool start_pending_{false};
+  bool greeting_due_{false};
   std::string last_state_;
 
   // The switch. Every time is the board's clock, in unix seconds.
