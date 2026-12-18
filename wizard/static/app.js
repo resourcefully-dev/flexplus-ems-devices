@@ -721,17 +721,37 @@ function connectFlexplus() {
       if (confirm("A certificate issued for the old key stops working with the new one. Make another key?")) await makeKey(true)();
     })))];
   };
-  const keySection = h("section", {}, h("div", { class: "head" }, h("h2", {}, "1. Make the key and register the board"),
-    device.csr ? tag("good", "Key made") : done.bundle ? tag("good", "Key from FLEX+") : tag("", "Not made yet")),
-  h("p", {}, done.bundle && !device.csr ? "FLEX+ generated the private key, and it is in the device's folder now. You need nothing else here."
-    : "The private key is made on this computer and stays here. FLEX+ gets a signing request only."),
-  device.csr ? request() : h("div", { class: "buttons" }, button("Make the key and the request", doing(keyProblem, makeKey(false)), { class: done.bundle ? "" : "main" })), keyProblem,
-  h("p", {}, "In FLEX+, open the asset and choose ", h("strong", {}, "Add sensor"), ". Enter:"),
-  h("dl", {}, [["Sensor kind", "FLEX+ MQTT device"], ["Device id", device.id], ["Display name", "The name people see in FLEX+"], ["Reporting interval", "Five minutes, unless you need another"],
-    ["Device key", "Certificate signing request, with the request above"]].flatMap(([name, text]) => [h("dt", {}, name), h("dd", {}, text)])),
-  h("p", {}, "Then download every file before you close the dialog. FLEX+ raises an alarm when a registered device stays silent, so do this on the day you install. ", link(DOCS + "docs/register-in-flexplus.md", "Register in FLEX+"), " has the details."),
-  h("details", {}, h("summary", {}, "FLEX+ generated the key"), h("p", {}, "If you chose Generate a key in FLEX+, you need no request from here. Add private-key.pem below with the other files. ",
-    "FLEX+ shows that key once, so download it before you close the dialog.")));
+  // Where the key is made: here, so it never leaves this computer, or in FLEX+, which gives it once in the bundle.
+  // Remembered for this device until the page is closed; otherwise worked out from what is in its folder.
+  const generated = done.bundle && !device.csr;
+  const where = memory(`key-${device.id}`) || (generated ? "flexplus" : "here");
+  const here = where === "here";
+  const pick = (value) => {
+    memory(`key-${device.id}`, value);
+    go(6, false);
+    document.querySelector("input[name=key-where]:checked").focus();  // the page was drawn again
+  };
+  const option = (value, title, text) => h("label", { class: "option" },
+    h("input", { type: "radio", name: "key-where", value, checked: where === value, onchange: () => pick(value) }),
+    h("span", {}, h("strong", {}, title), h("span", { class: "soft" }, text)));
+  const keyChoice = h("fieldset", { class: "options" }, h("legend", {}, "Where is the board's private key made?"),
+    option("here", "On this computer (recommended)", "The key never leaves this computer. FLEX+ gets a signing request and signs it."),
+    option("flexplus", "In FLEX+", "FLEX+ makes the key and gives it to you once, with the other files."));
+  const fields = [["Sensor kind", "FLEX+ MQTT device"], ["Device id", device.id], ["Display name", "The name people see in FLEX+"],
+    ["Reporting interval", "Five minutes, unless you need another"],
+    ["Device key", here ? "Certificate signing request. Paste the request above." : "Generate a key in FLEX+"]];
+  const keyTag = here ? (device.csr ? tag("good", "Key made") : tag("", "Not made yet"))
+    : generated ? tag("good", "Key from FLEX+") : tag("", "Not registered yet");
+  const keySection = h("section", {}, h("div", { class: "head" }, h("h2", {}, here ? "1. Make the key and register the board" : "1. Register the board"), keyTag),
+    here && h("p", {}, "The private key is made on this computer and stays here. FLEX+ gets a signing request only."),
+    here && (device.csr ? request() : h("div", { class: "buttons" }, button("Make the key and the request", doing(keyProblem, makeKey(false)), { class: "main" }))),
+    here && keyProblem,
+    !here && device.csr && note("warn", h("p", {}, "A key was made on this computer before. It is replaced by the private-key.pem that FLEX+ gives you.")),
+    h("p", {}, "In FLEX+, open the asset and choose ", h("strong", {}, "Add sensor"), ". Enter:"),
+    h("dl", {}, fields.flatMap(([name, text]) => [h("dt", {}, name), h("dd", {}, text)])),
+    h("p", {}, here ? "When you save the sensor, FLEX+ signs the request and offers the bundle to download."
+      : "When you save the sensor, FLEX+ offers the bundle to download. It shows the private key only this once, so download every file before you close the dialog."),
+    h("p", {}, "FLEX+ raises an alarm when a registered device stays silent, so do this on the day you install. ", link(DOCS + "docs/register-in-flexplus.md", "Register in FLEX+"), " has the details."));
 
   // The bundle
   const bundleProblem = h("div", {});
@@ -767,12 +787,15 @@ function connectFlexplus() {
     ondragleave: () => drop.classList.remove("over"),
     ondrop: (event) => { event.preventDefault(); drop.classList.remove("over"); take(event.dataTransfer.files); },
   }, h("label", { for: "files" }, "Drop the ZIP or the files here, or choose them"), picker,
-  h("span", { class: "hint" }, "certificate.pem, AmazonRootCA1.pem and thing.json, and private-key.pem if FLEX+ generated the key. Choose them all at once."));
-  const demoButton = (text, kind) => button(text, async () => send((await ours("demo-bundle", { kind })).files));
+  h("span", { class: "hint" }, here ? "The ZIP, or certificate.pem, AmazonRootCA1.pem and thing.json. Choose them all at once."
+    : "The ZIP, or certificate.pem, AmazonRootCA1.pem, thing.json and private-key.pem. Choose them all at once."));
+  const demoButton = (text, kind) => button(text, async () => send((await ours("demo-bundle", { kind: !here && kind === "good" ? "flexplus" : kind })).files));
   const bundleSection = h("section", {}, h("div", { class: "head" }, h("h2", {}, "2. Add the bundle"), done.bundle ? tag("good", "Checked and stored") : tag("", "Not added yet")),
+    h("p", {}, "After you download the bundle from FLEX+, add it here. The wizard checks that it is for this board",
+      here ? " and this key" : "", ", then keeps it in the device's folder."),
     device.identity && h("dl", {}, [["Device id", device.identity.thing_name], ["Endpoint", device.identity.endpoint], ["Environment", device.identity.environment],
       ["Certificate id", device.identity.certificate_id]].filter(([, text]) => text).flatMap(([name, text]) => [h("dt", {}, name), h("dd", {}, text)])),
-    drop, status.demo && h("div", { class: "buttons" }, demoButton("Demo: a right bundle", "good"), demoButton("Demo: for another device", "name"), demoButton("Demo: for another key", "key")),
+    drop, status.demo && h("div", { class: "buttons" }, demoButton("Demo: a right bundle", "good"), demoButton("Demo: for another device", "name"), here && demoButton("Demo: for another key", "key")),
     bundleProblem);
 
   // The try
@@ -836,7 +859,7 @@ function connectFlexplus() {
 
   return [
     ...title("Connect to FLEX+", "You register the board in FLEX+, and FLEX+ gives you its certificate."),
-    keySection, bundleSection, trySection, connectSection, done.connected && finished(),
+    keyChoice, keySection, bundleSection, trySection, connectSection, done.connected && finished(),
   ];
 }
 
