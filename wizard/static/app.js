@@ -96,14 +96,14 @@ function doing(place, action) {
   };
 }
 
-// Calls the function every second until it returns true or the step is left.
-function every(action) {
+// Calls the function every second, or every pause, until it returns true or the step is left.
+function every(action, pause = 1000) {
   const timer = { stopped: false };
   const round = async () => {
     if (timer.stopped) return;
     let done = false;
     try { done = await action(); } catch { /* the next round tries again */ }
-    if (!done && !timer.stopped) timer.id = setTimeout(round, 1000);
+    if (!done && !timer.stopped) timer.id = setTimeout(round, pause);
   };
   timers.push(timer);
   round();
@@ -462,24 +462,55 @@ function networkData() {
 
 // --- 5 Check ---------------------------------------------------------------------------------
 
-// The port the board is on, with a choice when it moved or there are several.
+// The port the board is on: whether it is plugged in now, and a choice when it moved or there are
+// several. It is looked for again every few seconds while the step is open, or at once with the button.
 function portChoice(changed) {
   const place = h("div", {});
-  api("ports").then(({ ports }) => {
-    if (ports.length < 2 && ports.includes(device.port)) return;
+  let ports = null;
+  let drawn = "";
+  const draw = () => {
+    const there = ports.includes(device.port);
     const options = ports.map((name) => [name, name]);
-    if (!ports.includes(device.port)) options.unshift([device.port, `${device.port} (not there now)`]);
+    if (!there) options.unshift([device.port, device.port]);
     const choice = select(options, device.port);
     const problem = h("div", {});
     choice.addEventListener("change", async () => {
       try {
         device = await ours("port", { port: choice.value });
         problem.replaceChildren();
+        show();
         if (changed) changed();
       } catch (error) { problem.replaceChildren(note("bad", h("p", {}, error.message))); }
     });
-    place.replaceChildren(field("port", "Port of the board", choice), problem);
-  }).catch(() => {});
+    const again = button("↻ Look again", async () => {
+      if (await look()) return;
+      again.textContent = there ? "Still plugged in" : "Not found yet";
+      setTimeout(() => (again.textContent = "↻ Look again"), 1500);
+    }, { class: "small", "aria-label": "Look for the board again" });
+    const hint = !there ? "Plug the board in over USB. The wizard looks for it every few seconds."
+      : ports.length > 1 ? "This computer has several ports. Choose the one the board is on." : null;
+    const box = field("port", "Port of the board", choice, hint);
+    const label = box.firstChild;
+    const head = h("div", { class: "head" });
+    box.insertBefore(head, label);
+    head.append(label, there ? tag("good", "Plugged in") : tag("bad", "Not plugged in"), again);
+    place.replaceChildren(box, problem);
+  };
+  // Draws again only when something changed, so a choice being made is not taken away.
+  const show = () => {
+    const now = JSON.stringify([ports, device.port]);
+    if (now === drawn) return false;
+    const before = drawn && JSON.parse(drawn);
+    drawn = now;
+    draw();
+    if (before) announce(ports.includes(device.port) ? "The board is plugged in" : "The board is not plugged in");
+    return true;
+  };
+  const look = async () => {
+    ports = (await api("ports")).ports;
+    return show();
+  };
+  every(async () => { await look(); return false; }, 3000);
   return place;
 }
 
