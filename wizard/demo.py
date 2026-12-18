@@ -287,7 +287,8 @@ class DemoRunner(Runner):
 
 def demo_bundle(device_id, csr=None, kind="good"):
     """A bundle as FLEX+ would issue it: {file name: bytes}. With a CSR the certificate is for its key,
-    otherwise a key comes along. kind "name" is for another device, "key" for another key."""
+    otherwise a key comes along. kind "name" is for another device, "key" for another key, and
+    "flexplus" a key FLEX+ generated even though a CSR was made here."""
     runner = Runner()
 
     def openssl(*command):
@@ -300,7 +301,7 @@ def demo_bundle(device_id, csr=None, kind="good"):
         ca, ca_key, key, request, certificate = (place / name for name in ("ca", "ca-key", "key", "csr", "crt"))
         openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key, "-out", ca, "-days", "2",
                 "-subj", "/CN=Demo Root CA")
-        generated = csr is None or kind == "key"
+        generated = csr is None or kind in ("key", "flexplus")
         if generated:
             openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", request,
                     "-subj", f"/CN={device_id}")
@@ -312,7 +313,7 @@ def demo_bundle(device_id, csr=None, kind="good"):
                  "endpoint": "demo-ats.iot.eu-central-1.amazonaws.com", "certificate_id": "demo"}
         files = {"certificate.pem": certificate.read_bytes(), "AmazonRootCA1.pem": ca.read_bytes(),
                  "thing.json": json.dumps(thing).encode()}
-        if generated and csr is None:
+        if generated and (csr is None or kind == "flexplus"):
             files["private-key.pem"] = key.read_bytes()
         return files
 

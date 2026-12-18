@@ -51,8 +51,10 @@ Ctrl-C. You can stop at any step: the next time, Start lists the device and carr
    You see every message the board sends, checked against the basics of
    [the profile](../spec/README.md), and the wizard plays FLEX+'s part: it sets the interval, asks
    for the live view and, with a relay, sends a reduction. You can go on without passing.
-6. **Connect to FLEX+.** Makes the private key and the signing request, for you to
-   [register the board](../docs/register-in-flexplus.md). It checks the bundle FLEX+ gives you,
+6. **Connect to FLEX+.** You choose where the board's private key is made. On your computer
+   (recommended), the wizard makes it with a signing request for you to
+   [register the board](../docs/register-in-flexplus.md). In FLEX+, the key comes in the bundle.
+   Either way you download the bundle from FLEX+ and add it to the wizard. It checks the bundle,
    tries it from your computer, flashes the board with it, and follows the board's log until it
    has told FLEX+ that it started.
 

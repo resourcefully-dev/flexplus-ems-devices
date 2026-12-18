@@ -50,6 +50,15 @@ class Bundle(unittest.TestCase):
         self.refused(as_sent(demo_bundle(ID, csr, "key")), "another private key")
         self.assertNotEqual(bundle.make_request(self.runner, self.folder, ID, again=True), csr)
 
+    def test_key_from_flexplus_after_a_request(self):
+        """The person made a request here, then chose Generate a key in FLEX+ after all."""
+        csr = bundle.make_request(self.runner, self.folder, ID)
+        files = demo_bundle(ID, csr, "flexplus")
+        self.save(as_sent(files))
+        place = self.folder / "bundle"
+        self.assertEqual((place / "private-key.pem").read_text().strip(), files["private-key.pem"].decode().strip())
+        self.assertFalse((place / "device.csr").exists(), "the request was for a key the board no longer has")
+
     def test_separate_files_with_their_key(self):
         self.save(as_sent(self.generated))
         for file in (self.folder / "bundle").iterdir():
