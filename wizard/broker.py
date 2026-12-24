@@ -33,7 +33,19 @@ RULES = {
 }
 
 # topic: (QoS, retained), from "Topics" in the spec
-TOPICS = {"telemetry": (1, False), "state": (1, True), "live": (0, False)}
+TOPICS = {"telemetry": (1, False), "state": (1, True), "live": (0, False), "info": (1, False)}
+# A channel's key in a telemetry, live or info key: letters and digits, and never a phase's.
+CHANNEL_KEY = re.compile(r"(?:power_w|energy_import_wh|energy_export_wh|voltage_v|current_a|power_factor|name)_(?!l[123]$)([a-z][a-z0-9]{0,7})")
+
+
+def channels(message):
+    """The channel keys a message carries, in the order they come."""
+    found = []
+    for key in message:
+        match = CHANNEL_KEY.fullmatch(key)
+        if match and match.group(1) not in found:
+            found.append(match.group(1))
+    return found
 METER_REASONS = {
     "boot", "no_rules", "no_config", "config", "bad_config", "rules", "rules_above_ceiling", "reduce",
     "release", "bad_until", "no_heartbeat", "min_gap", "max_duration", "daily_cap", "time_not_synced",
@@ -49,9 +61,12 @@ def number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def check_message(device_id, topic, qos, retain, payload):
-    """What is wrong with a message the board published, as short sentences. None is right."""
+def check_message(device_id, topic, qos, retain, payload, own=()):
+    """What is wrong with a message the board published, as short sentences. None is right. own:
+    the topics under the device's id that its firmware uses by itself, which FLEX+ lets pass."""
     problems = []
+    if topic in [f"{device_id}/{name}" for name in own]:
+        return problems
     kind = topic[len(device_id) + 5:] if topic.startswith(f"{device_id}/ems/") else None
     if kind not in TOPICS:
         return [f"A topic the profile does not have. At FLEX+, a topic outside {device_id}/ disconnects the board."]
@@ -68,15 +83,28 @@ def check_message(device_id, topic, qos, retain, payload):
         return problems + ["It is not a JSON object."]
     if not integer(message.get("v")) or message["v"] != 1:
         problems.append('"v" has to be the whole number 1.')
-    unsynced = kind == "state" and "ts" in message and message["ts"] is None
+    unsynced = kind in ("state", "info") and "ts" in message and message["ts"] is None
     if not integer(message.get("ts")) and not unsynced:
         problems.append('"ts" has to be a whole number.')
-    required = {"telemetry": ("energy_import_wh", "energy_export_wh"), "live": ("power_w",), "state": ()}[kind]
-    for key in required:
-        if not number(message.get(key)):
-            problems.append(f'"{key}" has to be a number.')
-    if kind == "telemetry" and ("power_w" not in message or not (message["power_w"] is None or number(message["power_w"]))):
-        problems.append('"power_w" has to be a number or null.')
+    if kind == "info":
+        for key, value in message.items():
+            if (key in ("model", "fw") or key.startswith("name_")) and not (isinstance(value, str) and 1 <= len(value) <= 32):
+                problems.append(f'"{key}" has to be text of 1 to 32 characters.')
+        return problems
+    # A device with channels reports each under its own keys, and no total: FLEX+ adds nothing up.
+    suffixes = [f"_{key}" for key in channels(message)] or [""]
+    if suffixes != [""] and any(key in message for key in ("power_w", "energy_import_wh", "energy_export_wh")):
+        problems.append("A message with channels may not carry a total as well.")
+    for suffix in suffixes:
+        if kind == "telemetry":
+            for key in (f"energy_import_wh{suffix}", f"energy_export_wh{suffix}"):
+                if not number(message.get(key)):
+                    problems.append(f'"{key}" has to be a number.')
+            power = f"power_w{suffix}"
+            if power not in message or not (message[power] is None or number(message[power])):
+                problems.append(f'"{power}" has to be a number or null.')
+    if kind == "live" and not any(number(message.get(f"power_w{suffix}")) for suffix in suffixes):
+        problems.append('"power_w" has to be a number.' if suffixes == [""] else "The power of one channel at least has to be a number.")
     if kind == "state":
         if not isinstance(message.get("reduced"), bool):
             problems.append('"reduced" has to be true or false.')
@@ -121,7 +149,7 @@ class LocalBroker:
         self.runner, self.jobs = runner, jobs
         self.lock = threading.RLock()
         self.device_id, self.broker, self.listener, self.folder = None, None, None, None
-        self.on_result = None
+        self.on_result, self.own = None, ()
         self.reset()
 
     def reset(self):
@@ -133,7 +161,7 @@ class LocalBroker:
     def running(self):
         return bool(self.broker and self.broker.state == "running" and not self.broker.wanted)
 
-    def start(self, device_id, on_result=None):
+    def start(self, device_id, on_result=None, own=()):
         with self.lock:
             if self.running():
                 if self.device_id == device_id:
@@ -144,7 +172,7 @@ class LocalBroker:
                 hint = " If Homebrew started it: brew services stop mosquitto" if "mosquitto" in owner else ""
                 raise UserError(f"Port {PORT} is taken by {owner}. Stop it, then start the broker again.{hint}", status=409)
             self.reset()
-            self.device_id, self.on_result = device_id, on_result
+            self.device_id, self.on_result, self.own = device_id, on_result, own
             self.folder = Path(tempfile.mkdtemp(prefix="flexplus-broker-"))
             config = self.folder / "local-broker.conf"
             # Without these two lines Mosquitto 2 takes connections from this computer only.
@@ -195,7 +223,7 @@ class LocalBroker:
     def receive(self, topic, qos, retain, payload):
         with self.lock:
             command = topic == f"{self.device_id}/ems/cmd"
-            problems = [] if command else check_message(self.device_id, topic, qos, retain, payload)
+            problems = [] if command else check_message(self.device_id, topic, qos, retain, payload, self.own)
             self.messages.append({
                 "time": time.strftime("%H:%M:%S"),
                 "topic": topic,
@@ -231,7 +259,8 @@ class LocalBroker:
         elif kind == "telemetry" and self._answered("interval", "config"):
             self.reports += 1
             self.progress = time.monotonic()
-            self.power = self.power or (self.reports > 1 and number(message.get("power_w")))
+            powers = [message.get(f"power_w_{key}") for key in channels(message)] or [message.get("power_w")]
+            self.power = self.power or (self.reports > 1 and any(number(power) for power in powers))
         elif kind == "live" and "live" in self.asked:
             self.live = message
 
@@ -284,12 +313,13 @@ class LocalBroker:
     def heartbeat(self):
         self.send({"type": "heartbeat", "ts": int(time.time())})
 
-    def ask(self, name):
-        """Send one of FLEX+'s commands, as docs/check-your-device.md does by hand."""
+    def ask(self, name, switch_id=0):
+        """Send one of FLEX+'s commands, as docs/check-your-device.md does by hand. The rules are
+        for the device's switch with this id."""
         commands = {
             "interval": lambda: {"type": "config", "report_interval_seconds": INTERVAL},
             "live": lambda: {"type": "watch", "seconds": WATCH_SECONDS},
-            "rules": lambda: {"type": "rules", **RULES},
+            "rules": lambda: {"type": "rules", **RULES, "switch_id": switch_id},
             "reduce": lambda: {"type": "reduce", "until": int(time.time()) + REDUCE_SECONDS},
             "release": lambda: {"type": "release"},
         }

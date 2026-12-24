@@ -18,6 +18,7 @@ import broker
 import bundle
 import demo
 import esp32_ct
+import shelly
 from jobs import JobManager
 from workspace import UserError, Workspace, check_device_id
 
@@ -43,7 +44,8 @@ class App:
         self.jobs = JobManager(runner)
         self.broker = broker.LocalBroker(runner, self.jobs)
         self.lock = threading.RLock()  # around every change of a wizard.json
-        self.boards = {}  # device id: the board as it was read
+        self.boards = {}  # MAC address: the board as it was read
+        self.shellies = {}  # device id: the Shelly as it was read, and the password it was read with
         self.board_job = None  # the one job that uses the board or ESPHome
         self.try_job, self.tries = None, {}
         self.version = None
@@ -54,7 +56,9 @@ class App:
     # --- Start and the board
 
     def status(self):
-        tools = [{"name": name, "found": bool(self.runner.which(name))} for name in TOOLS]
+        # only: the one type of device that needs the program.
+        tools = [{"name": name, "found": bool(self.runner.which(name)), "only": esp32_ct.TYPE if name == "esphome" else None}
+                 for name in TOOLS]
         if self.version is None and tools[0]["found"]:
             _, self.version = self.runner.run(["esphome", "version"], timeout=60)
         match = re.search(r"(\d{4})\.(\d+)\S*", self.version or "")
@@ -65,8 +69,7 @@ class App:
             "esphome_old": bool(match and (int(match.group(1)), int(match.group(2))) < ESPHOME_OLDEST),
             "workspace": str(self.workspace.root),
             "devices": [
-                {"id": state["id"], "done": state["done"], "clamps": len(state["clamps"]), "relay": state["relay"]["on"]}
-                for state in self.workspace.devices()
+                {"id": state["id"], "type": state.get("type"), "done": state["done"]} for state in self.workspace.devices()
             ],
             "clamp_pins": esp32_ct.CLAMP_PINS,
             "relay_pins": esp32_ct.RELAY_PINS,
@@ -87,7 +90,33 @@ class App:
         self.boards[board["mac"]] = board
         return board
 
+    def read_shelly(self, data):
+        """The Shelly on its hotspot, or the one at the address given."""
+        host = shelly.check_host(data["host"]) if data.get("host") else shelly.HOTSPOT
+        password = esp32_ct.text(data, "password") or None
+        found = shelly.read(self.runner.shelly(host, password))
+        self.shellies[found["id"]] = (found, password)
+        return found
+
+    def create_shelly(self, data):
+        found, password = self.shellies.get(data.get("shelly")) or (None, None)
+        if not found or not found["supported"]:
+            raise UserError("Read the Shelly first.")
+        device_id = check_device_id(found["id"])
+        with self.lock:
+            folder = self.workspace.create(device_id)
+            try:
+                if password:
+                    shelly.write_secrets(folder, {"password": password})
+                self.workspace.save(shelly.new_state(found))
+            except BaseException:
+                shutil.rmtree(folder)
+                raise
+        return self.device(device_id)
+
     def create(self, data):
+        if data.get("shelly"):
+            return self.create_shelly(data)
         board = self.boards.get(data.get("mac"))
         if not board:
             raise UserError("Read the board first.")
@@ -104,10 +133,18 @@ class App:
 
     # --- One device
 
+    def kind(self, device_id):
+        """The module of the device's type: where its secrets are, and how it is set up."""
+        return shelly if self.workspace.load(device_id).get("type") == shelly.TYPE else esp32_ct
+
+    def esp32_only(self, device_id):
+        if self.kind(device_id) is shelly:
+            raise UserError("A Shelly has no such step.", status=409)
+
     def device(self, device_id):
         """What the page knows of a device. Passwords and keys are only named as saved."""
         state, folder = self.workspace.load(device_id), self.workspace.folder(device_id)
-        saved = esp32_ct.read_secrets(folder)
+        saved = self.kind(device_id).read_secrets(folder)
         request = folder / bundle.FOLDER / bundle.CSR
         job = self.board_job
         return {
@@ -135,6 +172,14 @@ class App:
         self.update(device_id, lambda state: state["done"].update({step: value}))
 
     def electrical(self, device_id, data):
+        if self.kind(device_id) is shelly:
+            def choose(state):
+                before = list(state["channels"])
+                state.update(shelly.electrical(data, state))
+                state["done"]["electrical"] = True
+                return () if state["channels"] == before else ("flash", "local", "connected")
+            self.update(device_id, choose)
+            return self.device(device_id)
         values = esp32_ct.electrical(data)
 
         def change(state):
@@ -148,6 +193,8 @@ class App:
 
     def network(self, device_id, data):
         folder = self.workspace.folder(device_id)
+        if self.kind(device_id) is shelly:
+            return self.join(device_id, data)
         with self.lock:
             saved = esp32_ct.read_secrets(folder)
             flags, entries = esp32_ct.network(data, saved)
@@ -164,6 +211,7 @@ class App:
         return self.device(device_id)
 
     def set_port(self, device_id, data):
+        self.esp32_only(device_id)
         port = self.check_port(data.get("port"))
         self.update(device_id, lambda state: state.update(port=port))
         return self.device(device_id)
@@ -196,6 +244,96 @@ class App:
             self.board_job = job
         return {"job": job.id}
 
+    # --- The jobs on a Shelly
+
+    def shelly_job(self, device_id, name, steps_of, bundled=False, on_ok=None, **options):
+        """A job of steps on the Shelly. Where the Shelly answers is kept, however the job ends."""
+        with self.lock:
+            self.free_board()
+            folder, state = self.workspace.folder(device_id), self.workspace.load(device_id)
+            work = shelly.Work(self.runner, state, shelly.read_secrets(folder), bundle.identity(folder) if bundled else None)
+
+            def on_end(_job, result):
+                def change(now):
+                    now["host"] = work.host
+                    if result == "ok" and on_ok:
+                        return on_ok(now)
+                self.update(device_id, change)
+
+            job = self.jobs.start(name, steps_of(work), secrets=shelly.secret_values(folder), on_end=on_end, **options)
+            job.device_id, job.gives_way = device_id, False
+            self.board_job = job
+        return job
+
+    def join(self, device_id, data):
+        """Step 4 for a Shelly: keep the Wi-Fi and the password, then take it onto the network."""
+        folder = self.workspace.folder(device_id)
+        with self.lock:
+            state = self.workspace.load(device_id)
+            # Whether it has a password and a network is what it says now, not what it said at first.
+            found = {**state["shelly"], "hotspot": state["host"] == shelly.HOTSPOT}
+            try:
+                found["auth"] = bool(self.runner.shelly(state["host"]).info().get("auth_en"))
+            except shelly.Unreachable:
+                pass
+            shelly.write_secrets(folder, shelly.network(data, shelly.read_secrets(folder), found))
+
+            def joined(now):
+                now["done"]["network"] = True
+                return ("flash", "local", "connected")
+
+            self.shelly_job(device_id, "Take the Shelly onto the network", lambda work: work.join_steps(), on_ok=joined)
+        return self.device(device_id)
+
+    def networks(self, device_id, _data):
+        state, saved = self.workspace.load(device_id), shelly.read_secrets(self.workspace.folder(device_id))
+        return {"networks": shelly.networks(self.runner.shelly(state["host"], saved.get("password") or None))}
+
+    def set_host(self, device_id, data):
+        """Where the Shelly answers now: the address typed in, else the one kept, else its own name."""
+        state = self.workspace.load(device_id)
+        typed = shelly.check_host(data["host"]) if data.get("host") else None
+        for host in [typed] if typed else [state["host"], f"{device_id}.local"]:
+            try:
+                same = self.runner.shelly(host).info().get("id") == device_id
+            except shelly.Unreachable:
+                continue
+            if not same:
+                raise UserError(f"The Shelly at {host} is another one.", {"host": "This is another Shelly."})
+            self.update(device_id, lambda now: now.update(host=host))
+            return {**self.device(device_id), "reachable": True}
+        if typed:
+            raise UserError(f"No Shelly answers at {typed}.", {"host": "Nothing answers here."})
+        return {**self.device(device_id), "reachable": False}
+
+    def setup(self, device_id, _data):
+        """The scripts and the local broker's address onto the Shelly, as flashing does for a board."""
+        self.ready(device_id, "network")
+        if not shelly.read_secrets(self.workspace.folder(device_id)).get("local_broker"):
+            raise UserError("Start the local broker first: the Shelly is told its address.", status=409)
+
+        def done(now):
+            now["connection"] = "local"
+            now["done"]["flash"] = True
+            return ("connected",)
+
+        return {"job": self.shelly_job(device_id, "Set up the Shelly", lambda work: work.setup_steps(), on_ok=done).id}
+
+    def connect_shelly(self, device_id):
+        self.ready(device_id, "network", "bundle")
+        if self.try_job:
+            self.try_job.finish()
+            self.try_job.thread.join(timeout=8)
+
+        def done(now):
+            now["connection"] = "flexplus"
+            now["done"]["connected"] = True
+            return ("flash", "local")  # it no longer holds what the local test needs
+
+        job = self.shelly_job(device_id, "Connect the Shelly to FLEX+", lambda work: work.connect_steps(), bundled=True, on_ok=done)
+        threading.Thread(target=lambda: (job.thread.join(), job.state == "ok" and self.broker_stop(device_id, None)), daemon=True).start()
+        return {"job": job.id}
+
     def ready(self, device_id, *steps):
         state = self.workspace.load(device_id)
         names = {"network": "Save step 4 first.", "bundle": "Add the bundle first."}
@@ -205,6 +343,7 @@ class App:
         return state
 
     def config(self, device_id, _data):
+        self.esp32_only(device_id)
         self.ready(device_id, "network")
         return self.board_steps(
             device_id, "Check the configuration", [esp32_ct.config_step()], "local",
@@ -212,6 +351,7 @@ class App:
         )
 
     def flash(self, device_id, _data):
+        self.esp32_only(device_id)
         port = self.check_port(self.ready(device_id, "network")["port"])
 
         def on_end(_job, state):
@@ -221,6 +361,7 @@ class App:
         return self.board_steps(device_id, "Flash the board", esp32_ct.flash_steps(port), "local", on_end=on_end)
 
     def log(self, device_id, _data):
+        self.esp32_only(device_id)
         port = self.check_port(self.ready(device_id, "network")["port"])
         return self.board_steps(device_id, "The board's log", [esp32_ct.log_step(self.runner, port)], gives_way=True)
 
@@ -231,10 +372,10 @@ class App:
         address = broker.check_address(data.get("address"))
         folder = self.workspace.folder(device_id)
         with self.lock:
-            # The address is built into the firmware, so another one means flashing again.
-            if esp32_ct.write_secrets(folder, {"local_broker": address}):
+            # The address is built into the firmware, or set on the Shelly, so another one means doing that again.
+            if self.kind(device_id).write_secrets(folder, {"local_broker": address}):
                 self.update(device_id, lambda state: ("flash",))
-        self.broker.start(device_id, on_result=lambda name: self.local_passed(name))
+        self.broker.start(device_id, on_result=lambda name: self.local_passed(name), own=self.kind(device_id).OWN_TOPICS)
         return self.device(device_id)
 
     def local_passed(self, device_id):
@@ -253,8 +394,12 @@ class App:
         if self.broker.device_id != device_id:
             raise UserError("Start the local broker first.", status=409)
         if name in ("rules", "reduce", "release") and not state["relay"]["on"]:
-            raise UserError("This board has no relay. Add it in step 3.", status=409)
-        self.broker.ask(name)
+            raise UserError("This device has no relay for FLEX+. Add it in step 3.", status=409)
+        switch = state["relay"].get("id", 0)
+        if self.kind(device_id) is shelly and name == "rules":
+            switch = shelly.test_switch(data, state)
+            self.update(device_id, lambda now: now["relay"].update({"id": switch}))
+        self.broker.ask(name, switch)
         return self.broker.result()
 
     def messages(self, device_id, since):
@@ -317,6 +462,8 @@ class App:
 
     def connect(self, device_id, _data):
         """Build the identity in, flash, and follow the log until the board has told FLEX+ it started."""
+        if self.kind(device_id) is shelly:
+            return self.connect_shelly(device_id)
         port = self.check_port(self.ready(device_id, "network", "bundle")["port"])
         if self.try_job:
             self.try_job.finish()
@@ -353,7 +500,8 @@ POSTS = {
     "electrical": App.electrical, "network": App.network, "port": App.set_port, "config": App.config,
     "flash": App.flash, "log": App.log, "broker-start": App.broker_start, "broker-stop": App.broker_stop,
     "command": App.command, "skip": App.skip, "key": App.key, "bundle": App.add_bundle, "try": App.try_bundle,
-    "connect": App.connect, "demo-bundle": App.demo_bundle,
+    "connect": App.connect, "demo-bundle": App.demo_bundle, "networks": App.networks, "host": App.set_host,
+    "setup": App.setup,
 }
 
 
@@ -375,6 +523,8 @@ def answer(app, method, path, query, data):
     else:
         if parts == ["board"]:
             return app.read_board(data)
+        if parts == ["shelly"]:
+            return app.read_shelly(data)
         if parts == ["devices"]:
             return app.create(data)
         if parts == ["api-key"]:

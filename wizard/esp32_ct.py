@@ -17,6 +17,7 @@ from workspace import UserError, write_private
 REPOSITORY = Path(__file__).resolve().parent.parent
 SOURCE = REPOSITORY / "devices" / "esphome" / "ct-clamp"
 TYPE = "esp32-ct"
+OWN_TOPICS = ()  # this firmware publishes nothing but the profile's messages
 YAML_FILE = "flexplus-ct.yaml"
 SECRETS_FILE = "secrets.yaml"
 

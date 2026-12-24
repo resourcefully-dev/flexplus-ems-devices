@@ -160,6 +160,14 @@ def save(runner, folder, device_id, sent):
     return {key: str(thing.get(key) or "") for key in ("thing_name", "endpoint", "environment", "certificate_id")}
 
 
+def identity(folder):
+    """The stored bundle as a Shelly takes it: the three files' text, and the broker's address."""
+    place = folder / FOLDER
+    names = {"root": ROOT_CA, "certificate": CERTIFICATE, "key": KEY}
+    return {"endpoint": json.loads((place / THING).read_text(encoding="utf-8"))["endpoint"],
+            **{part: (place / name).read_text(encoding="utf-8") for part, name in names.items()}}
+
+
 def write_identity(folder, device_id):
     """Put the bundle into secrets.yaml, with the same code as bundle-to-secrets.py."""
     place = folder / FOLDER

@@ -1,22 +1,23 @@
 # The setup wizard
 
-A page in your browser that takes an ESP32 board with CT clamps from plugged in over USB to a
-meter that reports to FLEX+. It asks for what it needs, writes the board's configuration, flashes
-the board, tests it and connects it to FLEX+. You type no commands and edit no files.
+A page in your browser that takes a device to a meter that reports to FLEX+: an ESP32 board with
+CT clamps, plugged in over USB, or a Shelly fresh from its box. It asks for what it needs, sets the
+device up, tests it and connects it to FLEX+. You type no commands and edit no files.
 
-It is the quick route for the [ESP32 CT clamp sensor](../devices/esphome/ct-clamp/README.md), and
-does steps 2 to 6 of its manual. Wire the clamps first, as step 1 of the manual says. The Shelly
-Pro 3EM is not in the wizard yet: follow [its manual](../devices/shelly/pro-3em/README.md).
+For the [ESP32 CT clamp sensor](../devices/esphome/ct-clamp/README.md) it does steps 2 to 6 of its
+manual. Wire the clamps first, as step 1 of the manual says.
+
+For a Shelly it does everything after the wiring: see [A Shelly](#a-shelly) below.
 
 ## What you need
 
 - A Mac or a Linux computer with Python 3.9 or later. Windows is not tested.
-- [ESPHome](https://esphome.io/guides/installing_esphome/) 2026.3 or later, the
-  [Mosquitto](https://mosquitto.org/) broker and clients, and `openssl`. On a Mac:
+- The [Mosquitto](https://mosquitto.org/) broker and clients, and `openssl`. For an ESP32 also
+  [ESPHome](https://esphome.io/guides/installing_esphome/) 2026.3 or later. On a Mac:
   `brew install esphome mosquitto`. The wizard checks for each, and shows how to install what is
   missing.
-- The board and a USB cable, the Wi-Fi name and password, and for the last step an owner of the
-  FLEX+ workspace.
+- For an ESP32, the board and a USB cable. For a Shelly, Wi-Fi on this computer.
+- The Wi-Fi name and password, and for the last step an owner of the FLEX+ workspace.
 
 ## Start it
 
@@ -34,12 +35,14 @@ Ctrl-C. You can stop at any step: the next time, Start lists the device and carr
 | `--workspace FOLDER` | Keeps the devices in another folder than `~/flexplus-devices` |
 | `--port PORT` | Serves the page on this port, instead of any free one |
 | `--no-browser` | Only prints the page's address |
-| `--demo` | Plays every step with a made-up board, broker and FLEX+. Nothing is flashed or sent, and nothing is kept. `openssl` is the only program it needs |
+| `--demo` | Plays every step with a made-up board, Shelly, broker and FLEX+. Nothing is flashed or sent, and nothing is kept. `openssl` is the only program it needs |
 | `--demo-missing TOOL` | With `--demo`: as if this program is not installed |
 
 ## What each step does
 
-1. **Device type.** The ESP32 with CT clamps.
+These are the steps for an ESP32. [A Shelly](#a-shelly) has the same six, with its own content.
+
+1. **Device type.** The ESP32 with CT clamps, or a Shelly.
 2. **Connect the board.** Reads the chip and the MAC address over USB, and suggests a device id
    that is different for every board. Then it makes the device's folder.
 3. **Electrical data.** The mains voltage, the clamps with their pins and the names of their
@@ -65,6 +68,55 @@ The readings depend on your clamps. To
 `packages/ct-clamp.yaml` in the device's folder and flash again. The wizard never changes that
 file. It does write `flexplus-ct.yaml` again, and brings `flexplus_profile.h` up to date with your
 copy of this repository, so leave those two to the wizard.
+
+## A Shelly
+
+The wizard sets up a Shelly of the second generation or later that has a power meter and runs
+scripts: a Pro 3EM, a Pro EM-50, a Plus 1PM or a Plus 2PM. The Shelly keeps its own firmware.
+The wizard changes its settings over the Shelly's own API, and installs the two scripts of
+[devices/shelly](../devices/shelly/pro-3em/README.md), which find out by themselves what the
+Shelly measures.
+
+1. **Device type.** A Shelly.
+2. **Find the Shelly.** Wire it, power it, and join its hotspot with this computer: a new Shelly
+   opens one named after its model, without a password. The wizard finds it there and shows its
+   model, its device id, its firmware and what it measures. A Shelly that is on your network
+   already is found by its address instead. FLEX+ will know the Shelly by its own device id.
+3. **Channels and switches.** A Pro 3EM measures the three phases of one connection, which FLEX+
+   shows as L1 to L3 with their total. Any other Shelly measures circuits of their own, so each
+   of its meter channels or switches becomes a channel in FLEX+, which can be the meter of its
+   own asset. You say what each one measures; the Shelly keeps the names and tells them to
+   FLEX+. The wizard does not ask which switch FLEX+ may switch: you choose that in FLEX+. A
+   Shelly whose relay carries the load it measures, a 1PM or a 2PM, is on in normal operation,
+   and FLEX+ switches it off to reduce.
+4. **Network and password.** The Wi-Fi the Shelly has to join, and a password for the Shelly's own
+   page. The wizard gives the Shelly both, switches Shelly Cloud, Bluetooth and the hotspot off,
+   finds the Shelly on the network, and updates a firmware older than 1.4.2. With the hotspot gone
+   your computer returns to its own network by itself.
+5. **Check.** Starts a broker on your computer, names the channels, installs the scripts, points
+   the Shelly at that broker and restarts it. Then the same tests as for the ESP32. With a
+   relay, they really switch it; on a Shelly with several switches you choose which one the
+   test uses.
+6. **Connect to FLEX+.** The key, the registration and the bundle are as for the ESP32. The wizard
+   then puts the certificate and the key on the Shelly, points it at FLEX+'s broker, removes what
+   the test left on it, restarts it and waits until it is connected.
+
+In FLEX+, register a Shelly as a **FLEX+ MQTT device**, as step 6 says: that is the kind FLEX+
+takes channels from. FLEX+ steers one switch of a device for now, the one whose switch id you
+give when you link the switch to an asset.
+
+What the wizard does not do:
+
+- **The Switch add-on of a Pro 3EM.** Enable it first, as
+  [step 4 of the manual](../devices/shelly/pro-3em/README.md#4-enable-the-switch-add-on) says.
+- **A Shelly set up as a cover**, for a roller shutter. Set its device profile to Switch in its own
+  page first.
+- **The wall switch of a 1PM or a 2PM.** A button wired to the Shelly's input still switches its
+  relay. FLEX+ only counts a reduction it asked for.
+- **A password the Shelly has already.** The wizard uses it, and does not change it.
+
+The Shelly's folder holds `wizard.json`, `bundle/` and `secrets.json`, with the Wi-Fi password and
+the Shelly's own.
 
 ## Where your data is
 
@@ -93,6 +145,9 @@ you can go on by hand in it with the commands of the manual.
 
 | What you see | What to do |
 |---|---|
+| The Shelly is not found on its hotspot | This computer has to be on the Shelly's hotspot, a Wi-Fi network named after its model. A Shelly that was set up before has none: fill in its address, or hold its reset button for 10 seconds to start over |
+| The Shelly did not get onto the network | Check the name and the password. A Shelly uses 2.4 GHz networks only. Its hotspot is still on, so save step 4 again |
+| The Shelly does not answer any more | Its network gave it another address. Fill that in at "Address of the Shelly"; your router lists it under a name that starts with `shelly` |
 | The board is not found | Try another USB cable, since some only charge. Install the driver for the board's USB chip, CP210x or CH340. Close any other program that uses the port |
 | "This page has no access to the wizard" | The wizard was started again. Use the address it printed last |
 | Port 1883 is taken | Another broker runs on this computer. The message names it. If Homebrew started it: `brew services stop mosquitto` |
@@ -116,9 +171,10 @@ the board's files from there, so there is one copy of each.
 | `jobs.py` | Runs commands, and takes secrets out of their output |
 | `workspace.py` | The device folders and `wizard.json` |
 | `esp32_ct.py` | The ESP32 with CT clamps: its checks, its YAML and its secrets |
+| `shelly.py` | A Shelly: its API, what it measures, and the steps that set it up |
 | `broker.py` | The local broker, the message checks and FLEX+'s part |
 | `bundle.py` | The key, the signing request and the bundle |
-| `demo.py` | The made-up board and broker of `--demo`, which the tests use as well |
+| `demo.py` | The made-up board, Shelly and broker of `--demo`, which the tests use as well |
 | `static/` | The page |
 
 Run the tests with:

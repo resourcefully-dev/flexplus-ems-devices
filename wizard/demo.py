@@ -1,4 +1,4 @@
-"""--demo: the whole wizard with a made-up board, broker and FLEX+. Only openssl is real.
+"""--demo: the whole wizard with a made-up board, Shelly, broker and FLEX+. Only openssl is real.
 
 DemoRunner answers in place of the commands. Its board speaks just enough of the profile to walk
 through the test, with a minute shortened to a few seconds. demo_bundle() plays FLEX+'s part in
@@ -17,7 +17,8 @@ import time
 import zipfile
 from pathlib import Path
 
-from jobs import Runner
+import shelly
+from jobs import Runner, Task
 
 MINUTE = 3  # what a minute lasts in the demo, in seconds
 BOARD = {
@@ -59,35 +60,6 @@ Hard resetting via RTS pin...
 INFO Successfully uploaded program."""
 
 
-class Process:
-    """Stands in for subprocess.Popen: script(process) yields the lines of its output."""
-
-    def __init__(self, script, code=0):
-        self.stopping, self.ended, self.returncode = threading.Event(), threading.Event(), None
-        self.stdout = self._lines(script, code)
-
-    def _lines(self, script, code):
-        for line in script(self):
-            yield line + "\n"
-        self.returncode = -15 if self.stopping.is_set() else code
-        self.ended.set()
-
-    def pause(self, seconds):
-        """Wait. Returns whether the process has to stop."""
-        return self.stopping.wait(seconds)
-
-    def stop(self):
-        self.stopping.set()
-
-    def poll(self):
-        return self.returncode
-
-    def wait(self, timeout=None):
-        if not self.ended.wait(timeout):
-            raise subprocess.TimeoutExpired("demo", timeout)
-        return self.returncode
-
-
 def typed(text, delay):
     """A script that prints the text, a line at a time."""
     def script(process):
@@ -104,7 +76,7 @@ class Board:
     def __init__(self):
         self.listeners, self.lock, self.generation = [], threading.Lock(), 0
         self.on, self.interval, self.rules, self.until, self.last_end, self.wh = False, 0, None, 0, 0, 12.346
-        self.relay = False
+        self.relay, self.names = False, None
         self.device_id = BOARD["device_id"]
         self.clamps = 1
 
@@ -125,11 +97,25 @@ class Board:
     def start(self, folder):
         """Flashed: read what the firmware would hold, and say hello."""
         text = (Path(folder) / "flexplus-ct.yaml").read_text(encoding="utf-8")
-        self.device_id = re.search(r'thing_name: "(.+?)"', text).group(1)
-        self.clamps, self.relay = text.count("packages/ct-clamp.yaml"), "packages/switch.yaml" in text
+        self.begin(re.search(r'thing_name: "(.+?)"', text).group(1), text.count("packages/ct-clamp.yaml"),
+                   "packages/switch.yaml" in text)
+
+    def begin(self, device_id, clamps, relay, names=None):
+        """Connected to the broker under this id, with so many phases and with or without a switch.
+        With names it is a device with channels, one per name, which it tells in an info message."""
+        self.device_id, self.clamps, self.relay, self.names = device_id, clamps, relay, names
         self.on, self.until, self.interval, self.generation = True, 0, 0, self.generation + 1
         self.state("boot" if self.rules and self.relay else "no_rules")
         self.state("no_config")
+        self.info()
+
+    def info(self):
+        if self.names:
+            self.publish("info", {"v": 1, "ts": int(time.time()), "model": "Plus2PM", "fw": "1.7.1",
+                                  **{f"name_c{n}": name for n, name in enumerate(self.names, 1)}})
+
+    def suffix(self, n):
+        return f"_c{n}" if self.names else f"_l{n}"
 
     def later(self, seconds, action):
         generation = self.generation
@@ -147,19 +133,20 @@ class Board:
         ts = int(time.time()) // 60 * 60 + (0 if first else 60)
         phases = self.power()
         self.wh += sum(phases) / 60
-        message = {"v": 1, "ts": ts, "energy_import_wh": round(self.wh, 3), "energy_export_wh": 0,
-                   "power_w": None if first else sum(phases)}
+        message = {"v": 1, "ts": ts}
+        if not self.names:
+            message.update({"energy_import_wh": round(self.wh, 3), "energy_export_wh": 0, "power_w": None if first else sum(phases)})
         for n, watts in enumerate(phases, 1):
-            message.update({f"energy_import_wh_l{n}": round(self.wh / len(phases), 3), f"energy_export_wh_l{n}": 0,
-                            f"power_w_l{n}": None if first else watts})
+            message.update({f"energy_import_wh{self.suffix(n)}": round(self.wh / len(phases), 3), f"energy_export_wh{self.suffix(n)}": 0,
+                            f"power_w{self.suffix(n)}": None if first else watts})
         self.publish("telemetry", message)
         self.later(MINUTE, self.report)
 
     def live(self, left):
         phases = self.power()
-        message = {"v": 1, "ts": int(time.time()), "power_w": sum(phases)}
+        message = {"v": 1, "ts": int(time.time()), **({} if self.names else {"power_w": sum(phases)})}
         for n, watts in enumerate(phases, 1):
-            message.update({f"power_w_l{n}": watts, f"current_a_l{n}": round(watts / 230, 2)})
+            message.update({f"power_w{self.suffix(n)}": watts, f"current_a{self.suffix(n)}": round(watts / 230, 2)})
         self.publish("live", message, qos=0)
         if left > 2:
             self.later(1, lambda: self.live(left - 2))
@@ -177,6 +164,7 @@ class Board:
         if kind == "config":
             self.interval, self.generation = command["report_interval_seconds"], self.generation + 1
             self.state("config", command_id)
+            self.info()
             self.later(MINUTE, lambda: self.report(first=True))
         elif kind == "watch":
             self.later(0.5, lambda: self.live(command["seconds"]))
@@ -200,11 +188,126 @@ class Board:
             self.end("release", command_id)
 
 
+SHELLY = {
+    "id": "shellyplus2pm-a1b2c3d4e5f6", "mac": "A1B2C3D4E5F6", "model": "SNSW-102P16EU", "gen": 2, "app": "Plus2PM",
+    "ver": "1.0.8", "profile": "switch",
+}
+SHELLY_ADDRESS = "192.168.1.50"
+NETWORKS = [{"ssid": "home", "rssi": -48}, {"ssid": "neighbours", "rssi": -80}, {"ssid": "home", "rssi": -71}]
+
+
+class FakeShelly:
+    """The made-up Shelly, a Plus 2PM fresh from its box: on its hotspot, without a password and with
+    a firmware that is too old. It keeps what it is told, and its meter script is the made-up board."""
+
+    def __init__(self, board):
+        self.board, self.lock = board, threading.RLock()
+        self.hosts, self.ha1, self.version = {shelly.HOTSPOT}, None, SHELLY["ver"]
+        self.ssid, self.scripts, self.files, self.config = None, [], {}, {}
+        self.mqtt, self.back, self.running = {}, 0, False
+        self.switch = [{"output": True, "name": None}, {"output": False, "name": None}]
+
+    def reach(self, host):
+        if host not in self.hosts or time.monotonic() < self.back:
+            raise shelly.Unreachable(f"Nothing answers at {host}: the demo's Shelly is not there.")
+
+    def info(self, host):
+        with self.lock:
+            self.reach(host)
+            return {**SHELLY, "ver": self.version, "auth_en": bool(self.ha1)}
+
+    def status(self):
+        switches = {f"switch:{n}": {"id": n, "output": switch["output"], "apower": 0.0, "aenergy": {"total": 12.3},
+                                    "ret_aenergy": {"total": 0.0}} for n, switch in enumerate(self.switch)}
+        wifi = {"sta_ip": SHELLY_ADDRESS if self.ssid else None, "ssid": self.ssid, "status": "got ip" if self.ssid else "disconnected"}
+        return {"sys": {}, "wifi": wifi, "mqtt": {"connected": self.connected()}, **switches}
+
+    def connected(self):
+        return self.running and str(self.mqtt.get("server", "")).endswith(":8883") and len(self.files) == 3
+
+    def restart(self):
+        """Down for a moment; then the scripts start, and on the local broker the meter says hello."""
+        self.back, self.running = time.monotonic() + MINUTE / 3, len(self.scripts) == 2
+        local = str(self.mqtt.get("server", "")).endswith(":1883")
+        self.board.on = False
+        if self.running and local:
+            names = [switch["name"] or f"switch {n}" for n, switch in enumerate(self.switch)]
+            self.board.later(MINUTE / 2, lambda: self.board.begin(SHELLY["id"], len(self.switch), True, names))
+
+    def call(self, host, password, method, params):
+        with self.lock:
+            self.reach(host)
+            if self.ha1 and (not password or shelly.ha1(SHELLY["id"], password) != self.ha1):
+                raise shelly.NeedsPassword("The Shelly has a password, and this is not it." if password
+                                           else "The Shelly has a password. Fill it in.")
+            config = params.get("config") or {}
+            if method == "Shelly.GetStatus":
+                return self.status()
+            if method == "Shelly.GetConfig":
+                return {f"switch:{n}": {"id": n, "name": switch["name"]} for n, switch in enumerate(self.switch)}
+            if method == "WiFi.Scan":
+                return {"results": NETWORKS}
+            if method == "WiFi.GetStatus":
+                return self.status()["wifi"]
+            if method == "WiFi.SetConfig":
+                if "sta" in config:
+                    self.ssid = config["sta"]["ssid"]
+                    self.hosts.add(SHELLY_ADDRESS)
+                if config.get("ap", {}).get("enable") is False:
+                    self.hosts.discard(shelly.HOTSPOT)
+            elif method == "Shelly.SetAuth":
+                self.ha1 = params["ha1"]
+            elif method == "Shelly.Update":
+                self.back, self.version = time.monotonic() + MINUTE, "1.7.1"
+            elif method == "Switch.SetConfig":
+                self.switch[params["id"]].update(config)
+            elif method == "Script.List":
+                return {"scripts": [{"id": n, "name": script["name"]} for n, script in enumerate(self.scripts, 1)]}
+            elif method == "Script.Create":
+                self.scripts.append({"name": params["name"], "code": ""})
+                return {"id": len(self.scripts)}
+            elif method == "Script.PutCode":
+                script = self.scripts[params["id"] - 1]
+                script["code"] = (script["code"] if params["append"] else "") + params["code"]
+            elif method == "Script.GetStatus":
+                return {"id": params["id"], "running": self.running, "mem_free": 16000}
+            elif method == "MQTT.SetConfig":
+                self.mqtt = config
+            elif method == "MQTT.GetStatus":
+                return {"connected": self.connected()}
+            elif method in ("Shelly.PutUserCA", "Shelly.PutTLSClientCert", "Shelly.PutTLSClientKey"):
+                self.files[method] = (self.files.get(method, "") if params["append"] else "") + params["data"]
+            elif method == "Shelly.Reboot":
+                self.restart()
+            elif method == "KVS.Delete":
+                raise shelly.RpcError(method, -105, "not found")
+            elif method not in ("Cloud.SetConfig", "BLE.SetConfig", "Script.Stop", "Script.SetConfig"):
+                raise shelly.RpcError(method, 404, "No handler")
+            return {}
+
+
+class FakeClient:
+    """Stands in for shelly.Client."""
+
+    def __init__(self, fake, host, password):
+        self.fake, self.host, self.password = fake, host, password
+
+    def info(self):
+        return self.fake.info(self.host)
+
+    def call(self, method, params=None, timeout=None):
+        return self.fake.call(self.host, self.password, method, params or {})
+
+
 class DemoRunner(Runner):
     demo = True
 
     def __init__(self, missing=()):
         self.missing, self.board, self.broker_on = set(missing), Board(), False
+        self.fake = FakeShelly(self.board)
+
+    def shelly(self, host, password=None):
+        return FakeClient(self.fake, host, password)
 
     def which(self, name):
         if name in self.missing:
@@ -232,19 +335,19 @@ class DemoRunner(Runner):
     def popen(self, command, cwd=None):
         tool, action = command[0], command[1]
         if tool == "mosquitto":
-            return Process(self._broker)
+            return Task(self._broker)
         if tool == "mosquitto_sub":
             if "--cert" in command:
-                return Process(lambda process: self._try(process, command[command.index("-i") + 1]))
-            return Process(self._listen)
+                return Task(lambda process: self._try(process, command[command.index("-i") + 1]))
+            return Task(self._listen)
         if action == "config":
-            return Process(typed(CONFIG.format(name=Path(cwd).name), 0.1))
+            return Task(typed(CONFIG.format(name=Path(cwd).name), 0.1))
         if action == "compile":
-            return Process(typed(BUILD, 0.5))
+            return Task(typed(BUILD, 0.5))
         if action == "upload":
-            return Process(lambda process: self._upload(process, cwd))
+            return Task(lambda process: self._upload(process, cwd))
         if action == "logs":
-            return Process(lambda process: self._log(process, Path(cwd).name))
+            return Task(lambda process: self._log(process, Path(cwd).name))
         raise OSError(f"the demo has no answer to {command}")
 
     def _broker(self, process):

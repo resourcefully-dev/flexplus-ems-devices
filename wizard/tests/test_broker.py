@@ -40,6 +40,13 @@ class Messages(unittest.TestCase):
         ):
             self.assertEqual(len(problems(kind, payload, **changes)), 1, (kind, payload, changes))
 
+    def test_own_topics(self):
+        # A Shelly's firmware says under its id whether it is connected. Only such a device may.
+        topic = f"{ID}/online"
+        self.assertEqual(broker.check_message(ID, topic, 1, True, "true", own=("online",)), [])
+        self.assertEqual(len(broker.check_message(ID, topic, 1, True, "true")), 1)
+        self.assertEqual(len(broker.check_message(ID, "other/online", 1, True, "true", own=("online",))), 1)
+
     def test_address(self):
         self.assertEqual(broker.check_address("192.168.1.20"), "192.168.1.20")
         for bad in ("", "localhost", "127.0.0.1", "a b", "1.2.3.4:1883", None, '"x"'):

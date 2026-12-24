@@ -2,7 +2,8 @@
 
 Short commands go through Runner.run(). Long ones (esphome, mosquitto) are jobs: JobManager
 starts them in a thread of their own, and stops every one when the wizard exits. No output is
-written to disk, and secrets are taken out of it before it is kept.
+written to disk, and secrets are taken out of it before it is kept. A step of a job is a command,
+or a function of the wizard itself that runs as a Task.
 """
 
 import itertools
@@ -103,6 +104,11 @@ class Runner:
             start_new_session=True,  # so stopping it stops the compilers it started as well
         )
 
+    def shelly(self, host, password=None):
+        """The Shelly at this address, to ask and to set."""
+        import shelly
+        return shelly.Client(host, password)
+
     def port_answers(self, port):
         """Whether something on this computer accepts connections on the TCP port."""
         try:
@@ -112,12 +118,50 @@ class Runner:
             return False
 
 
+class Failure(Exception):
+    """A task that cannot go on, in words for its log."""
+
+
+class Task:
+    """Stands in for subprocess.Popen: script(task) yields the lines of its output, and raises a
+    Failure to end as failed."""
+
+    def __init__(self, script, code=0):
+        self.stopping, self.ended, self.returncode = threading.Event(), threading.Event(), None
+        self.stdout = self._lines(script, code)
+
+    def _lines(self, script, code):
+        try:
+            for line in script(self):
+                yield line + "\n"
+        except Failure as failure:
+            code = 1
+            yield f"{failure}\n"
+        self.returncode = -15 if self.stopping.is_set() else code
+        self.ended.set()
+
+    def pause(self, seconds):
+        """Wait. Returns whether the task has to stop."""
+        return self.stopping.wait(seconds)
+
+    def stop(self):
+        self.stopping.set()
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if not self.ended.wait(timeout):
+            raise subprocess.TimeoutExpired("task", timeout)
+        return self.returncode
+
+
 def stop_process(process):
     """Ask the process and everything it started to stop, and insist after three seconds."""
     for name, wait in (("SIGTERM", 3), ("SIGKILL", 3)):
         if process.poll() is not None:
             return
-        if hasattr(process, "stop"):  # a scripted process of the demo
+        if hasattr(process, "stop"):  # a task
             process.stop()
         else:
             try:
@@ -158,8 +202,9 @@ class Job:
                     if self.wanted:
                         break
                     self.step = title
-                    self.process = self.runner.popen(command, cwd=self.cwd)
-                self._add("$ " + " ".join(str(part) for part in command))
+                    self.process = Task(command) if callable(command) else self.runner.popen(command, cwd=self.cwd)
+                if not callable(command):
+                    self._add("$ " + " ".join(str(part) for part in command))
                 concealer = Concealer(self.secrets)
                 for raw in self.process.stdout:
                     line = concealer.clean(raw.rstrip("\r\n"))

@@ -4,7 +4,11 @@
 
 const DOCS = "https://github.com/resourcefully-dev/flexplus-ems-devices/blob/main/";
 const MANUAL = DOCS + "devices/esphome/ct-clamp/README.md";
-const STEPS = ["Start", "Device type", "Connect the board", "Electrical data", "Network and passwords", "Check", "Connect to FLEX+"];
+const SHELLY_MANUAL = DOCS + "devices/shelly/pro-3em/README.md";
+const STEP_NAMES = {
+  "esp32-ct": ["Start", "Device type", "Connect the board", "Electrical data", "Network and passwords", "Check", "Connect to FLEX+"],
+  shelly: ["Start", "Device type", "Find the Shelly", "Channels and switches", "Network and password", "Check", "Connect to FLEX+"],
+};
 const MAC = /Mac/.test(navigator.platform);
 const INSTALL = {
   esphome: MAC ? "brew install esphome" : "pip install esphome",
@@ -17,7 +21,8 @@ const INSTALL = {
 const page = document.getElementById("page");
 let status = null; // what the wizard says of this computer
 let device = null; // the device being set up
-let board = null; // a board that was read and has no folder yet
+let board = null; // a board or a Shelly that was read and has no folder yet
+let chosen = "esp32-ct"; // the type of a device that has no folder yet
 let step = 0;
 let timers = []; // the polls of this step
 
@@ -75,6 +80,13 @@ async function api(path, data) {
   if (!response.ok) throw Object.assign(new Error(answer.error), { fields: answer.fields || {}, status: response.status });
   return answer;
 }
+
+const type = () => (device ? device.type : chosen);
+const isShelly = () => type() === "shelly";
+const it = () => (isShelly() ? "Shelly" : "board"); // what the texts both types share call the device
+const steps = () => STEP_NAMES[type()];
+// What FLEX+ shows as L1 to L3: the board's clamps, or the phases of a three-phase Shelly.
+const phases = () => (isShelly() ? Array.from({ length: device.shelly.channels }, () => ({ name: "" })) : device.clamps);
 
 const ours = (path, data) => api(`devices/${device.id}${path ? "/" + path : ""}`, data);
 
@@ -209,12 +221,14 @@ const ticked = (node, name) => Boolean(node.elements[name] && node.elements[name
 
 // --- Moving between the steps ----------------------------------------------------------------
 
-const toolsFound = () => status.tools.every((tool) => tool.found);
+// A program only one type of device needs does not stand in the way of the other.
+const toolsFound = (kind = type()) => status.tools.every((tool) => tool.found || (tool.only && tool.only !== kind));
 
 function reachable(number) {
   if (number === 0) return true;
+  if (number === 1) return toolsFound("shelly");
   if (!toolsFound()) return false;
-  if (number <= 2) return true;
+  if (number === 2) return true;
   if (!device) return false;
   const done = device.done;
   return [done.board, done.electrical, done.network, done.local || done.bundle || done.connected][number - 3];
@@ -222,11 +236,11 @@ function reachable(number) {
 
 function stepDone(number) {
   const done = device ? device.done : {};
-  return [toolsFound(), device, done.board, done.electrical, done.network, done.local, done.connected][number];
+  return [toolsFound(device ? type() : "shelly"), device, done.board, done.electrical, done.network, done.local, done.connected][number];
 }
 
 function paintSteps() {
-  document.getElementById("steps").replaceChildren(...STEPS.map((name, number) => {
+  document.getElementById("steps").replaceChildren(...steps().map((name, number) => {
     const state = stepDone(number);
     const skipped = state === "skipped";
     return h("li", { class: skipped ? "skipped" : state ? "done" : "", ...(number === step ? { "aria-current": "step" } : {}) },
@@ -246,9 +260,10 @@ function go(number, focus = true) {
   step = reachable(number) ? number : 0;
   memory("step", step);
   memory("device", device ? device.id : null);
+  memory("chosen", chosen);
   paintSteps();
-  page.replaceChildren(...PAGES[step]().filter(Boolean));
-  document.title = `${STEPS[step]} · FLEX+ device setup`;
+  page.replaceChildren(...PAGES[type()][step]().filter(Boolean));
+  document.title = `${steps()[step]} · FLEX+ device setup`;
   scrollTo(0, 0);
   if (focus) page.focus();
 }
@@ -263,43 +278,47 @@ const next = (text, props) => button(text, () => go(step + 1), { class: "main", 
 
 // --- Start -----------------------------------------------------------------------------------
 
+const missingNow = () => status.tools.filter((tool) => !tool.found);
+
 function start() {
-  const missing = status.tools.filter((tool) => !tool.found);
+  const missing = missingNow();
   const commands = [...new Set(missing.map((tool) => INSTALL[tool.name]))];
   const again = async () => {
     status = await api("status");
     go(0);
-    announce(toolsFound() ? "Every program is there." : "Something is still missing.");
+    announce(missingNow().length ? "Something is still missing." : "Every program is there.");
   };
   const problem = h("div", {});
   return [
-    ...title("Set up a device for FLEX+", "From a board plugged in over USB to a meter that reports to FLEX+, in six steps. " +
+    ...title("Set up a device for FLEX+", "From a board plugged in over USB, or a Shelly fresh from its box, to a meter that reports to FLEX+, in six steps. " +
       "Everything happens on this computer, and you can stop and carry on later."),
     h("section", {}, h("h2", {}, "Programs the wizard uses"),
       h("ul", { class: "plain" }, status.tools.map((tool) => h("li", {}, tool.found ? tag("good", "Found") : tag("bad", "Missing"),
-        " ", h("code", {}, tool.name), tool.name === "esphome" && status.esphome ? ` ${status.esphome}` : ""))),
+        " ", h("code", {}, tool.name), tool.name === "esphome" && status.esphome ? ` ${status.esphome}` : "",
+        tool.only && h("span", { class: "hint" }, "Only for the ESP32. A Shelly does not need it.")))),
       status.esphome_old && note("warn", h("p", {}, "This ESPHome is older than 2026.3, which the board needs. Update it first.")),
       missing.length > 0 && note("bad", h("p", {}, "Install what is missing, in a terminal:"), commands.map(copyable)),
       missing.length > 0 && h("div", { class: "buttons" }, button("Check again", doing(problem, again), { class: "main" })), problem),
     status.devices.length > 0 && h("section", {}, h("h2", {}, "Carry on with a device"),
       h("ul", { class: "plain" }, status.devices.map((known) => h("li", { class: "choice" },
-        h("span", {}, h("strong", {}, known.id), h("span", { class: "hint" }, progress(known.done))),
+        h("span", {}, h("strong", {}, known.id), h("span", { class: "hint" }, progress(known.done, known.type))),
         button("Carry on", async () => {
           device = await api(`devices/${known.id}`);
           go([2, 3, 4, 5, 6].find((number) => !stepDone(number)) || 6);
-        }, { disabled: !toolsFound(), "aria-label": `Carry on with ${known.id}` }))))),
+        }, { disabled: !toolsFound(known.type), "aria-label": `Carry on with ${known.id}` }))))),
     h("div", { class: "buttons" }, button("Set up a new device", () => { device = board = null; go(1); },
-      { class: "main", disabled: !toolsFound() })),
+      { class: "main", disabled: !toolsFound("shelly") })),
     h("p", { class: "soft" }, "Each device gets a folder in ", h("code", {}, status.workspace), ". It holds passwords and the device's private key, so keep it private."),
   ];
 }
 
-function progress(done) {
-  if (done.connected) return "Connected to FLEX+";
-  if (done.bundle) return "Has its bundle, not connected yet";
-  if (done.local === true) return "Passed the local test";
-  if (done.network) return "Configured, not checked yet";
-  return "Not configured yet";
+function progress(done, kind) {
+  const name = kind === "shelly" ? "Shelly. " : "ESP32. ";
+  if (done.connected) return name + "Connected to FLEX+";
+  if (done.bundle) return name + "Has its bundle, not connected yet";
+  if (done.local === true) return name + "Passed the local test";
+  if (done.network) return name + (kind === "shelly" ? "On the network, not checked yet" : "Configured, not checked yet");
+  return name + "Not configured yet";
 }
 
 // --- 1 Device type ---------------------------------------------------------------------------
@@ -307,13 +326,23 @@ function progress(done) {
 function deviceType() {
   return [
     ...title("Which device is it?"),
-    h("section", { class: "choice" }, h("div", {}, h("h2", {}, "ESP32 with CT clamps (ESPHome)"),
-      h("p", { class: "soft" }, "A board with one to three current clamps, with or without a relay.")),
-    next(device ? "Continue" : "Choose", { "aria-label": "Choose the ESP32 with CT clamps" })),
-    h("section", { class: "choice" }, h("div", {}, h("h2", {}, "Shelly Pro 3EM"),
-      h("p", { class: "soft" }, "Not in the wizard yet. Its manual takes you through the same steps in the meter's own web page.")),
-    link(DOCS + "devices/shelly/pro-3em/README.md", "Open the manual")),
+    choice("esp32-ct", "ESP32 with CT clamps (ESPHome)", "A board with one to three current clamps, with or without a relay. Plugged into this computer over USB.",
+      !toolsFound("esp32-ct") && "This needs ESPHome, which is not installed. Start shows how to install it."),
+    choice("shelly", "Shelly", "A Shelly with a power meter and scripts: a Pro 3EM, a Pro EM-50, a Plus 1PM or a Plus 2PM. " +
+      "Fresh from its box or on your network already. No cable: the wizard reaches it over Wi-Fi."),
   ];
+}
+
+// One type of device. A device that has its folder is of one type for good.
+function choice(kind, heading, text, missing) {
+  const other = device && device.type !== kind;
+  return h("section", { class: "choice" }, h("div", {}, h("h2", {}, heading), h("p", { class: "soft" }, text),
+    missing && h("p", { class: "why" }, missing)),
+  !other && button(device ? "Continue" : "Choose", () => {
+    if (!device && chosen !== kind) board = null;
+    chosen = kind;
+    go(2);
+  }, { class: "main", disabled: Boolean(missing), "aria-label": `Choose the ${heading}` }));
 }
 
 // --- 2 Connect the board ---------------------------------------------------------------------
@@ -460,6 +489,178 @@ function networkData() {
   ];
 }
 
+// --- 2 to 4 for a Shelly ---------------------------------------------------------------------
+
+function shellyReview(read) {
+  const one = read.channels === 1;
+  const what = read.kind === 1 ? (one ? "1 meter channel" : `${read.channels} meter channels`)
+    : one ? "1 switch with a meter" : `${read.channels} switches, each with a meter`;
+  const measures = read.kind === null ? "Nothing the scripts can read"
+    : read.kind === 0 ? "Three phases, shown in FLEX+ as L1 to L3" : `${what}, ${one ? "a channel" : "each a channel of its own"} in FLEX+`;
+  return h("section", {}, h("div", { class: "head" }, h("h2", {}, "Your Shelly"), read.supported ? tag("good", "Can be set up") : tag("bad", "Cannot be set up")),
+    h("dl", {}, [["Model", read.model], ["Device id", read.id], ["Firmware", read.firmware], ["Measures", measures],
+      ["Switches", read.switches.length ? read.switches.map((id) => `switch ${id}`).join(", ") : "None"],
+      ["Reached", read.hotspot ? "On its own hotspot" : `At ${read.host}${read.ssid ? `, on ${read.ssid}` : ""}`]]
+      .flatMap(([name, text]) => [h("dt", {}, name), h("dd", {}, text)])),
+    read.problem && note("bad", h("p", {}, read.problem)));
+}
+
+function findShelly() {
+  if (device) {
+    return [...title("Find the Shelly", "This Shelly has its folder already. To set up another one, go back to Start."),
+      shellyReview(device.shelly), h("dl", {}, h("dt", {}, "Folder"), h("dd", {}, device.folder)),
+      h("div", { class: "buttons" }, next("Continue"))];
+  }
+  const place = h("div", {});
+  const problem = h("div", {});
+  const looking = h("p", { class: "why" }, "The wizard looks for it every few seconds.");
+  let found = false;
+  const show = () => {
+    if (!board || board.kind === undefined) return;
+    found = true;
+    looking.hidden = true;
+    for (const section of ways) section.hidden = true;
+    const creating = h("div", {});
+    place.replaceChildren(shellyReview(board), board.supported ? h("section", {},
+      h("p", {}, "You register the Shelly in FLEX+ under exactly this id: ", h("strong", {}, board.id), "."),
+      h("div", { class: "buttons" }, button("Create the device", doing(creating, async () => {
+        device = await api("devices", { shelly: board.id });
+        status = await api("status");
+        go(3);
+      }), { class: "main" }), button("Look for another Shelly", () => { board = null; go(2); })), creating)
+      : h("div", { class: "buttons" }, button("Look again", () => { board = null; go(2); }, { class: "main" })));
+  };
+  const read = async (data) => {
+    board = await api("shelly", data);
+    show();
+    announce("The Shelly was found");
+  };
+  const known = form("Read this Shelly", async (node) => read({ host: value(node, "host").trim(), password: value(node, "password") }),
+    field("host", "Address of the Shelly", h("input", { spellcheck: "false", autocomplete: "off", placeholder: "192.168.1.30" }),
+      "Your router lists it, under a name that starts with shelly."),
+    field("password", "Its password, if it has one", password(false)));
+  const ways = [
+    h("section", {}, h("h2", {}, "A Shelly fresh from its box"),
+      h("ol", {},
+        h("li", {}, "Wire the Shelly and give it power. Have a qualified electrician do the wiring."),
+        h("li", {}, "It opens a Wi-Fi hotspot of its own, named after its model, such as ", h("code", {}, "ShellyPlus2PM-A1B2C3D4E5F6"), ", without a password."),
+        h("li", {}, "Join that hotspot with this computer, in its Wi-Fi menu. Then come back to this page.")),
+      h("p", { class: "soft" }, "This computer has no internet while it is on the hotspot. The wizard keeps working: it runs on this computer."),
+      looking, h("div", { class: "buttons" }, button("Look now", doing(problem, () => read({})), { class: "main" })), problem,
+      h("details", {}, h("summary", {}, "There is no hotspot"), h("p", {}, "A Shelly that was set up before has its hotspot off. ",
+        "If it is on your network, fill in its address below. To start over, hold its reset button for 10 seconds, which puts it back as it left the factory."))),
+    h("section", {}, h("h2", {}, "A Shelly that is on your network already"), known),
+  ];
+  show();
+  every(async () => {
+    if (!found) await read({});
+    return found;
+  }, 3000);
+  return [...title("Find the Shelly"), ...ways, place];
+}
+
+function shellyRelay() {
+  const found = device.shelly;
+  const switches = found.switches;
+  const part = found.kind === 1 ? "Meter channel" : "Switch";
+  const names = device.channels.map((channel, n) => field(`name_${n}`, `${part} ${channel.id}`,
+    h("input", { type: "text", maxlength: 32, value: channel.name, placeholder: n ? "Boiler" : "Heat pump" })));
+  return [
+    ...title("Channels and switches"),
+    form("Save and continue", async (node) => {
+      device = await ours("electrical", { names: device.channels.map((_, n) => node.querySelector(`[name=name_${n}]`).value) });
+      go(4);
+    },
+    h("section", {}, h("h2", {}, "What it measures"),
+      ...(found.kind === 0 ? [h("p", {}, "The three phases of one connection, shown in FLEX+ as L1, L2 and L3 with their total."),
+        h("p", { class: "soft" }, "The script finds this out by itself each time it starts. There is nothing to set.")]
+        : [h("p", {}, `${found.kind === 1 ? "Each meter channel" : "Each switch"} measures a circuit of its own, so FLEX+ gets each as a channel that can be the meter of its own asset. Nothing is added up. Say what each one measures:`),
+          ...names,
+          h("p", { class: "soft" }, "The Shelly keeps these names and tells them to FLEX+, which shows them as they are. To change one later, come back here.")])),
+    h("section", {}, h("h2", {}, switches.length === 1 ? "Switch" : "Switches"), switches.length
+      ? h("p", {}, `FLEX+ can switch ${switches.length === 1 ? `switch ${switches[0]}` : `any of switches ${switches.join(", ")}`} of this Shelly. You choose that in FLEX+, when you link a switch to an asset, and not here.`)
+      : h("p", { class: "soft" }, "This Shelly has no switch. A Pro 3EM gets one with its Switch add-on, which has to be enabled first: see ",
+        link(SHELLY_MANUAL + "#4-enable-the-switch-add-on", "Enable the Switch add-on"), ". Then start again with this Shelly."),
+      switches.length > 0 && (device.relay.off_reduces
+        ? note("warn", h("p", {}, "A switch of this Shelly carries the load it measures. In normal operation it is on, and FLEX+ switches it off to reduce. FLEX+ steers one switch of a device for now."))
+        : h("p", { class: "soft" }, "Relay off is normal operation, so wire the contactor so that the load runs while the relay is off. See ",
+          link(SHELLY_MANUAL + "#1-wire-the-meter", "Wire the meter"), ".")))),
+  ];
+}
+
+function shellyNetwork() {
+  const saved = (name) => device.saved.includes(name);
+  const onHotspot = device.host === "192.168.33.1";
+  const names = h("datalist", { id: "networks" });
+  const log = logBox("What the wizard does on the Shelly");
+  const problem = h("div", {});
+  const state = h("p", { class: "why" });
+  const forward = h("div", { class: "buttons", hidden: !device.done.network }, next("Continue"));
+  const watch = (job) => follow(job, log, async (output) => {
+    await refresh();
+    state.textContent = "";
+    if (output.state === "ok") {
+      announce("The Shelly is on the network");
+      go(5);
+    } else if (output.state === "failed") {
+      problem.replaceChildren(note("bad", h("p", {}, `This failed: ${output.step}. The last line of the log says why.`)));
+      announce("Failed");
+    }
+  }, (output) => { if (output.state === "running") state.textContent = `${output.step || "Starting"}…`; });
+  ours("networks", {}).then((found) => names.replaceChildren(...found.networks.map((name) => h("option", { value: name })))).catch(() => {});
+  if (device.job) api(`jobs/${device.job}`).then((output) => { if (output.state === "running") watch(device.job); }).catch(() => {});
+  return [
+    ...title("Network and password", "They are stored in the device's folder on this computer. The page never shows a saved password again."),
+    device.done.network && note("good", h("p", {}, `The Shelly is on the network, at ${device.host}. Save again only to change something.`)),
+    form("Save and continue", async (node) => {
+      problem.replaceChildren();
+      device = await ours("network", { wifi_ssid: value(node, "wifi_ssid").trim(), wifi_password: value(node, "wifi_password"), password: value(node, "password") });
+      watch(device.job);
+    },
+    h("section", {}, h("h2", {}, "Wi-Fi"),
+      field("wifi_ssid", "Network name", h("input", { value: device.wifi_ssid, autocomplete: "off", spellcheck: "false", list: "networks" }),
+        onHotspot ? "The networks the Shelly sees are suggested. It uses 2.4 GHz networks only, and the network needs the internet."
+          : "The Shelly is on a network already. Leave this empty to keep it."), names,
+      field("wifi_password", "Wi-Fi password", password(saved("wifi_password")))),
+    h("section", {}, h("h2", {}, "The Shelly's own password"),
+      field("password", device.shelly.auth ? "The password this Shelly has" : "Password of the Shelly", password(saved("password")),
+        "For the Shelly's own page, with the user admin. Without one, anyone on the network can change the Shelly and read its key. Store it in a password manager."))),
+    h("section", {}, h("h2", {}, "What happens when you save"),
+      h("ol", {},
+        h("li", {}, "The Shelly joins this network and gets its password."),
+        h("li", {}, "Shelly Cloud, Bluetooth and the Shelly's hotspot are switched off."),
+        onHotspot && h("li", {}, "With the hotspot gone, this computer goes back to its own network by itself. If it does not, choose your network in its Wi-Fi menu."),
+        h("li", {}, "The wizard finds the Shelly on the network, and updates its firmware when it is too old for the scripts.")),
+      state, problem, log),
+    forward,
+  ];
+}
+
+// Where the Shelly answers: looked for every few seconds while the step is open, and an address to
+// fill in when the network gave it another one.
+function hostChoice(changed) {
+  const address = h("input", { value: device.host, spellcheck: "false", autocomplete: "off" });
+  const state = tag("", "Looking…");
+  const problem = h("div", {});
+  const look = async (typed) => {
+    const answer = await ours("host", typed ? { host: typed } : {});
+    const moved = answer.host !== device.host;
+    device = { ...device, host: answer.host };
+    if (moved || typed) address.value = answer.host;
+    setTag(state, answer.reachable ? "good" : "bad", answer.reachable ? "Answers" : "Does not answer");
+    if (changed) changed();
+  };
+  const again = button("↻ Look again", doing(problem, () => look(address.value.trim() === device.host ? "" : address.value.trim())),
+    { class: "small", "aria-label": "Look for the Shelly again" });
+  const box = field("host", "Address of the Shelly", address, "Found by the wizard. Fill in another one if the network gave the Shelly a new address.");
+  const label = box.firstChild;
+  const head = h("div", { class: "head" });
+  box.insertBefore(head, label);
+  head.append(label, state, again);
+  every(async () => { if (document.activeElement !== address) await look(""); return false; }, 5000);
+  return h("div", {}, box, problem);
+}
+
 // --- 5 Check ---------------------------------------------------------------------------------
 
 // The port the board is on: whether it is plugged in now, and a choice when it moved or there are
@@ -515,6 +716,7 @@ function portChoice(changed) {
 }
 
 function check() {
+  const shelly = isShelly();
   const parts = {};
   const section = (name, heading, ...children) => {
     parts[name] = { tag: tag("", ""), problem: h("div", {}) };
@@ -541,8 +743,9 @@ function check() {
       await refresh();
       if (output.state === "failed") parts[name === "log" ? "flash" : name].problem.replaceChildren(note("bad", h("p", {}, {
         config: "ESPHome does not accept the configuration. The output says what is wrong.",
-        flash: output.step.startsWith("Build") ? "The build failed. The end of the log says why. The first build needs the internet."
-          : "The board was not flashed. Check the cable, and that no other program uses the port.",
+        flash: shelly ? `This failed: ${output.step}. The last line of the log says why.`
+          : output.step.startsWith("Build") ? "The build failed. The end of the log says why. The first build needs the internet."
+            : "The board was not flashed. Check the cable, and that no other program uses the port.",
         log: "The log stopped. Check the cable, and that no other program uses the port.",
       }[name])));
       announce({ ok: "Done", failed: "Failed", stopped: "Stopped" }[output.state]);
@@ -553,8 +756,8 @@ function check() {
     async () => begin(name, (await ours(path, {})).job));
 
   const configButton = button("Check the configuration", act("config", "config"), { class: "main" });
-  const flashButton = button("Flash the board", act("flash", "flash"), { class: "main" });
-  const flashWhy = h("p", { class: "why" }, "Start the broker first: its address is built into the firmware.");
+  const flashButton = button(shelly ? "Set up the Shelly" : "Flash the board", act("flash", shelly ? "setup" : "flash"), { class: "main" });
+  const flashWhy = h("p", { class: "why" }, shelly ? "Start the broker first: the Shelly is told its address." : "Start the broker first: its address is built into the firmware.");
   const logButton = button("Show the board's log", act("log", "log"));
   const stopButton = button("Stop", async () => { if (job) await api(`jobs/${job}/stop`, {}); });
 
@@ -566,7 +769,7 @@ function check() {
     paint();
     paintSteps();
     listen();
-  }, field("address", "Address of this computer", address, "Found on this computer. The board connects to it, so both have to be on the same network."));
+  }, field("address", "Address of this computer", address, `Found on this computer. The ${it()} connects to it, so both have to be on the same network.`));
   const brokerStop = button("Stop the broker", async () => { device = await ours("broker-stop", {}); test = device.test; paint(); });
 
   // 5.4 the messages
@@ -604,35 +807,52 @@ function check() {
   const relayList = h("ul", { class: "plain" });
   const askProblem = h("div", {});
   askProblem.after_ = () => paint();
-  const ask = (name) => doing(askProblem, async () => { test = await ours("command", { name }); paint(); });
+  // A Shelly with several switches: the one the relay test uses. FLEX+ makes its own choice later.
+  const testSwitch = shelly && device.shelly.switches.length > 1 && select(device.shelly.switches.map((id) => [id, `Switch ${id}`]), device.relay.id);
+  const ask = (name) => doing(askProblem, async () => {
+    test = await ours("command", { name, ...(testSwitch ? { switch: Number(testSwitch.value) } : {}) });
+    paint();
+  });
   const intro = [
-    ...title("Check", "The board first talks to a broker on this computer, where the wizard plays FLEX+'s part. No FLEX+ account is needed yet."),
-    device.connection === "flexplus" && note("warn", h("p", {}, "This board is set for FLEX+. Checking or flashing here sets it back to the broker on this computer. Connect it again in step 6 afterwards.")),
+    ...title("Check", `The ${it()} first talks to a broker on this computer, where the wizard plays FLEX+'s part. No FLEX+ account is needed yet.`),
+    device.connection === "flexplus" && note("warn", h("p", {}, `This ${it()} is set for FLEX+. ${shelly ? "Setting it up" : "Checking or flashing"} here sets it back to the broker on this computer. Connect it again in step 6 afterwards.`)),
   ];
   const pointer = note("", h("p", {}));
-  const sections = [
+  // A Shelly has no configuration to check, so its parts are numbered from the broker on.
+  const first = shelly ? 0 : 1;
+  const brokerSection = section("broker", `${first + 1}. Start the local broker`, brokerForm, h("div", { class: "buttons" }, brokerStop),
+    h("p", { class: "soft" }, "It has no password, so use it on a network you trust. If the computer asks whether mosquitto may accept connections, allow it."));
+  const sections = shelly ? [
+    brokerSection,
+    section("flash", "2. Set up the Shelly", hostChoice(),
+      h("p", { class: "soft" }, "Names the channels, installs the two FLEX+ scripts, points the Shelly at the broker on this computer and restarts it. This takes about a minute."),
+      h("div", { class: "buttons" }, flashButton, stopButton), flashWhy, flashLog),
+  ] : [
     section("config", "1. Check the configuration", h("div", { class: "buttons" }, configButton), configLog),
-    section("broker", "2. Start the local broker", brokerForm, h("div", { class: "buttons" }, brokerStop),
-      h("p", { class: "soft" }, "It has no password, so use it on a network you trust. If the computer asks whether mosquitto may accept connections, allow it.")),
+    brokerSection,
     section("flash", "3. Flash the board", portChoice(() => paint()), h("p", { class: "soft" }, "The first build takes several minutes."),
       h("div", { class: "buttons" }, flashButton, logButton, stopButton), flashWhy, flashLog, boardLog),
-    section("messages", "4. What the board says", h("p", { class: "soft" }, "Every message on the broker shows up here, checked against the basics of the profile."), messages, pointer),
   ];
+  sections.push(section("messages", `${first + 3}. What the ${it()} says`, h("p", { class: "soft" }, "Every message on the broker shows up here, checked against the basics of the profile."), messages, pointer));
+  const reducing = device.relay.off_reduces ? "off" : "on"; // what the relay does for a reduction
+  const releasing = device.relay.off_reduces ? "on" : "off";
   const asks = {
     interval: button("Send interval", ask("interval"), { class: "main" }), live: button("Ask for the live view", ask("live"), { class: "main" }),
     rules: button("Send rules", ask("rules")), reduce: button("Reduce for 60 s", ask("reduce")), release: button("Release", ask("release")),
   };
   const subtest = (heading, ...children) => h("div", { class: "subtest" }, h("h3", {}, heading), ...children);
-  sections.push(section("play", "5. Play FLEX+'s part", askProblem,
+  sections.push(section("play", `${first + 4}. Play FLEX+'s part`, askProblem,
     subtest("Test 1: the reports", h("div", { class: "buttons" }, asks.interval), reportList),
     subtest("Test 2: the live view", h("div", { class: "buttons" }, asks.live), liveList, live),
     subtest("Test 3: the relay", device.relay.on
       ? note("warn", h("p", {}, "These really switch the relay. Disconnect the contactor, or use a load that may go off."))
-      : h("p", { class: "soft" }, "Nothing to test: this board has no relay. You can add one in step 3."),
+      : h("p", { class: "soft" }, shelly ? "Nothing to test: this Shelly has no switch." : "Nothing to test: FLEX+ switches no relay of this board. You can add one in step 3."),
+    device.relay.on && testSwitch && field("switch", "Switch to test", testSwitch, "Send rules again after choosing another one. In FLEX+ you choose the switch anew."),
     device.relay.on && h("div", { class: "buttons" }, asks.rules, asks.reduce, asks.release), relayList)));
 
   // A line of the checklist: ticked, crossed when the board refused or is late, or open with what to wait for.
-  const NO_ANSWER = "The board did not answer. Is it still connected? Choose \"Show the board's log\" in part 3: it has to say \"Connected\" after [mqtt].";
+  const NO_ANSWER = shelly ? "The Shelly did not answer. Is it still connected? Choose Set up the Shelly again in part 2."
+    : "The board did not answer. Is it still connected? Choose \"Show the board's log\" in part 3: it has to say \"Connected\" after [mqtt].";
   function item(ok, text, name, waiting) {
     const refused = !ok && answerOf(name);
     const late = !ok && test && test.late.includes(name);
@@ -643,12 +863,14 @@ function check() {
       h("span", {}, text, why ? h("span", { class: "error" }, why) : !ok && waiting && h("span", { class: "hint" }, waiting)));
   }
   const lateReports = () => (test.reports ? "The second report is late. " : "No report came. ") + (test.clock === false
-    ? "The board's clock is not set, and it sends no readings without it. It needs a time server, so a network with internet."
-    : "Is the board still connected? Choose \"Show the board's log\" in part 3, then Send interval again.");
+    ? `The ${it()}'s clock is not set, and it sends no readings without it. It needs a time server, so a network with internet.`
+    : shelly ? "Is the Shelly still connected? Choose Set up the Shelly again in part 2, then Send interval again."
+      : "Is the board still connected? Choose \"Show the board's log\" in part 3, then Send interval again.");
   const REASONS = {
     min_gap: "min_gap: the rules ask for 5 minutes between two reductions", no_heartbeat: "no_heartbeat: the board heard no heartbeat lately",
     time_not_synced: "time_not_synced: the board's clock is not set yet. It needs a time server, so a network with internet",
-    no_rules: "no_rules: send the rules first", rules_above_ceiling: "rules_above_ceiling: was the board flashed after the relay was added?",
+    no_rules: "no_rules: send the rules first",
+    rules_above_ceiling: shelly ? "rules_above_ceiling: the Shelly has no such switch" : "rules_above_ceiling: was the board flashed after the relay was added?",
   };
   const answerOf = (name) => test && test.answers[name] ? REASONS[test.answers[name]] || test.answers[name] : null;
 
@@ -663,13 +885,13 @@ function check() {
     const busy = Boolean(running && running !== "log");
     const on = Boolean(test && test.running);
     const result = (name, ok, waiting) => setTag(parts[name].tag, ok === true ? "good" : ok === false ? "bad" : "", ok === true ? "Done" : ok === false ? "Failed" : waiting);
-    if (running === "config") setTag(parts.config.tag, "busy", "Checking…");
+    if (shelly) { /* no configuration to check */ } else if (running === "config") setTag(parts.config.tag, "busy", "Checking…");
     else result("config", done.config, "Not checked yet");
     if (busy && running === "flash") setTag(parts.flash.tag, "busy", `${runningStep || "Starting"}…`);
-    else result("flash", done.flash, "Not flashed yet");
+    else result("flash", done.flash, shelly ? "Not set up yet" : "Not flashed yet");
     setTag(parts.broker.tag, on ? "good" : "", on ? "Running" : "Not running");
     if (!on) setTag(parts.messages.tag, "", "Needs the broker");
-    else if (!test.heard) setTag(parts.messages.tag, "busy", "Waiting for the board…");
+    else if (!test.heard) setTag(parts.messages.tag, "busy", `Waiting for the ${it()}…`);
     else setTag(parts.messages.tag, test.problems ? "bad" : "good", test.problems ? `${test.problems} with a problem` : "All in order");
     setTag(parts.play.tag, done.local === true ? "good" : "", done.local === true ? "Passed" : "Not passed yet");
 
@@ -686,37 +908,41 @@ function check() {
     }
     const seen = test || { answers: {}, reports: 0 };
     reportList.replaceChildren(
-      item(seen.interval, "The board confirms the interval", "interval"),
+      item(seen.interval, `The ${it()} confirms the interval`, "interval"),
       item(seen.reports >= 2 && seen.power, `Two reports arrive by themselves after that (${Math.min(seen.reports, 2)} of 2)`, "reports",
         seen.interval && (seen.reports ? "Wait 1 minute for the second report" : "Wait up to 1 minute for the first report")));
     liveList.replaceChildren(
       item(seen.live, "The live view arrives", "live"));
     relayList.replaceChildren(...(device.relay.on ? [
-      item(seen.answers.rules === "rules", "The board stores the rules", "rules"),
-      item(seen.answers.reduce === "reduce", "The board accepts the reduction, and the relay turns on", "reduce"),
-      item(seen.answers.release === "release", "The board confirms the release, and the relay turns off", "release"),
-      seen.answers.rules && h("li", {}, tag(seen.reduced ? "busy" : "", seen.reduced ? "The relay is on now" : "The relay is off now")),
+      item(seen.answers.rules === "rules", `The ${it()} stores the rules`, "rules"),
+      item(seen.answers.reduce === "reduce", `The ${it()} accepts the reduction, and the relay turns ${reducing}`, "reduce"),
+      item(seen.answers.release === "release", `The ${it()} confirms the release, and the relay turns ${releasing}`, "release"),
+      seen.answers.rules && h("li", {}, tag(seen.reduced ? "busy" : "", `The relay is ${seen.reduced ? reducing : releasing} now`)),
     ].filter(Boolean) : []));
     pointer.hidden = !on || !test.heard || test.interval;
-    pointer.firstChild.textContent = "The board is connected, and waits to hear how often to report. It sends no readings until then: go on to part 5 and choose Send interval.";
+    pointer.firstChild.textContent = `The ${it()} is connected, and waits to hear how often to report. It sends no readings until then: go on to part ${first + 4} and choose Send interval.`;
     if (test) {
       live.hidden = !test.live;
       if (test.live) {
         const box = (name, watts, amps) => h("div", {}, name, h("strong", {}, `${watts} W`), amps === undefined ? "" : `${amps} A`);
-        live.replaceChildren(box("Total", test.live.power_w), ...device.clamps.map((clamp, n) =>
+        if (shelly && device.channels.length) {
+          live.replaceChildren(...device.channels.map((channel) => test.live[`power_w_${channel.key}`] === undefined
+            ? h("div", {}, channel.name, h("strong", {}, "No reading"))
+            : box(`${channel.name} (${channel.key})`, test.live[`power_w_${channel.key}`], test.live[`current_a_${channel.key}`])));
+        } else live.replaceChildren(box("Total", test.live.power_w), ...phases().map((clamp, n) =>
           test.live[`power_w_l${n + 1}`] === undefined ? h("div", {}, clamp.name || `L${n + 1}`, h("strong", {}, "No reading"))
             : box(clamp.name ? `${clamp.name} (L${n + 1})` : `L${n + 1}`, test.live[`power_w_l${n + 1}`], test.live[`current_a_l${n + 1}`])));
       }
     }
     forward.textContent = done.local ? "Continue" : "Continue anyway";
     forward.disabled = busy;
-    forwardWhy.textContent = done.local === true ? "The board does what FLEX+ expects of it." : "The test is not passed yet. A mistake is easier to find here than at FLEX+.";
+    forwardWhy.textContent = done.local === true ? `The ${it()} does what FLEX+ expects of it.` : "The test is not passed yet. A mistake is easier to find here than at FLEX+.";
   }
   paint();
   if (test && test.running) listen();
   if (device.job) {
     api(`jobs/${device.job}`).then((output) => {
-      const name = { "Check the configuration": "config", "Flash the board": "flash", "The board's log": "log" }[output.name];
+      const name = { "Check the configuration": "config", "Flash the board": "flash", "The board's log": "log", "Set up the Shelly": "flash" }[output.name];
       if (name && output.state === "running") begin(name, device.job);
     }).catch(() => {});
   }
@@ -726,6 +952,7 @@ function check() {
 // --- 6 Connect to FLEX+ ----------------------------------------------------------------------
 
 function connectFlexplus() {
+  const shelly = isShelly();
   const done = device.done;
   const again = async () => { await refresh(); go(6, false); };
 
@@ -765,7 +992,7 @@ function connectFlexplus() {
   const option = (value, title, text) => h("label", { class: "option" },
     h("input", { type: "radio", name: "key-where", value, checked: where === value, onchange: () => pick(value) }),
     h("span", {}, h("strong", {}, title), h("span", { class: "soft" }, text)));
-  const keyChoice = h("fieldset", { class: "options" }, h("legend", {}, "Where is the board's private key made?"),
+  const keyChoice = h("fieldset", { class: "options" }, h("legend", {}, `Where is the ${it()}'s private key made?`),
     option("here", "On this computer (recommended)", "The key never leaves this computer. FLEX+ gets a signing request and signs it."),
     option("flexplus", "In FLEX+", "FLEX+ makes the key and gives it to you once, with the other files."));
   const fields = [["Sensor kind", "FLEX+ MQTT device"], ["Device id", device.id], ["Display name", "The name people see in FLEX+"],
@@ -773,7 +1000,7 @@ function connectFlexplus() {
     ["Device key", here ? "Certificate signing request. Paste the request above." : "Generate a key in FLEX+"]];
   const keyTag = here ? (device.csr ? tag("good", "Key made") : tag("", "Not made yet"))
     : generated ? tag("good", "Key from FLEX+") : tag("", "Not registered yet");
-  const keySection = h("section", {}, h("div", { class: "head" }, h("h2", {}, here ? "1. Make the key and register the board" : "1. Register the board"), keyTag),
+  const keySection = h("section", {}, h("div", { class: "head" }, h("h2", {}, here ? `1. Make the key and register the ${it()}` : `1. Register the ${it()}`), keyTag),
     here && h("p", {}, "The private key is made on this computer and stays here. FLEX+ gets a signing request only."),
     here && (device.csr ? request() : h("div", { class: "buttons" }, button("Make the key and the request", doing(keyProblem, makeKey(false)), { class: "main" }))),
     here && keyProblem,
@@ -822,7 +1049,7 @@ function connectFlexplus() {
     : "The ZIP, or certificate.pem, AmazonRootCA1.pem, thing.json and private-key.pem. Choose them all at once."));
   const demoButton = (text, kind) => button(text, async () => send((await ours("demo-bundle", { kind: !here && kind === "good" ? "flexplus" : kind })).files));
   const bundleSection = h("section", {}, h("div", { class: "head" }, h("h2", {}, "2. Add the bundle"), done.bundle ? tag("good", "Checked and stored") : tag("", "Not added yet")),
-    h("p", {}, "After you download the bundle from FLEX+, add it here. The wizard checks that it is for this board",
+    h("p", {}, `After you download the bundle from FLEX+, add it here. The wizard checks that it is for this ${it()}`,
       here ? " and this key" : "", ", then keeps it in the device's folder."),
     device.identity && h("dl", {}, [["Device id", device.identity.thing_name], ["Endpoint", device.identity.endpoint], ["Environment", device.identity.environment],
       ["Certificate id", device.identity.certificate_id]].filter(([, text]) => text).flatMap(([name, text]) => [h("dt", {}, name), h("dd", {}, text)])),
@@ -842,12 +1069,12 @@ function connectFlexplus() {
     announce(device.try ? device.try.message : "");
   }), { class: done.tried ? "" : "main", disabled: !done.bundle });
   const trySection = h("section", {}, h("div", { class: "head" }, h("h2", {}, "3. Try it from this computer"), tryTag),
-    h("p", { class: "soft" }, "Connects once with the bundle, for a few seconds. If the board is connected to FLEX+ already, the broker cuts it off for that moment."),
+    h("p", { class: "soft" }, `Connects once with the bundle, for a few seconds. If the ${it()} is connected to FLEX+ already, the broker cuts it off for that moment.`),
     h("div", { class: "buttons" }, tryButton), tryProblem, result && note(result.ok ? "good" : "bad", h("p", {}, result.message)), tryLog);
 
   // The board
   const connectProblem = h("div", {});
-  const connectLog = logBox("Build log and log of the board");
+  const connectLog = logBox(shelly ? "What the wizard does on the Shelly" : "Build log and log of the board");
   const connectTag = done.connected ? tag("good", "Connected") : tag("", "Not connected yet");
   const waiting = h("p", { class: "why" });
   let job = null;
@@ -862,7 +1089,7 @@ function connectFlexplus() {
       await refresh();
       if (output.state === "ok") {
         go(6, false);
-        announce("The board is connected to FLEX+");
+        announce(`The ${it()} is connected to FLEX+`);
         return;
       }
       connectButton.disabled = tryButton.disabled = false;
@@ -871,25 +1098,27 @@ function connectFlexplus() {
       if (output.state === "failed") connectProblem.replaceChildren(note("bad", h("p", {}, `This failed: ${output.step}. The end of the log says why.`)));
     }, (output) => {
       if (output.state === "running") setTag(connectTag, "busy", `${output.step || "Starting"}…`);
-      if (output.step.startsWith("Read")) {
+      if (output.step.startsWith(shelly ? "Wait" : "Read")) {
         logSince = logSince || Date.now();
-        waiting.textContent = Date.now() - logSince < 90000 ? "Waiting for the board to tell FLEX+ how it started. This takes up to a minute."
-          : "The board has not reached FLEX+ yet. Lines with [mqtt] or [wifi] in the log say why. Does step 3 here work? Does the board's network allow port 8883?";
+        waiting.textContent = Date.now() - logSince < 90000 ? `Waiting for the ${it()} to ${shelly ? "connect to FLEX+" : "tell FLEX+ how it started"}. This takes up to a minute.`
+          : shelly ? "The Shelly has not reached FLEX+ yet. Does part 3 here work? Does the Shelly's network allow port 8883?"
+            : "The board has not reached FLEX+ yet. Lines with [mqtt] or [wifi] in the log say why. Does step 3 here work? Does the board's network allow port 8883?";
       }
     });
   };
-  const connectButton = button("Connect the board", doing(connectProblem, async () => followConnect((await ours("connect", {})).job)),
+  const connectButton = button(`Connect the ${it()}`, doing(connectProblem, async () => followConnect((await ours("connect", {})).job)),
     { class: done.connected ? "" : "main", disabled: !done.bundle });
   connectProblem.after_ = () => { if (!stop.hidden) connectButton.disabled = true; };
-  const connectSection = h("section", {}, h("div", { class: "head" }, h("h2", {}, "4. Connect the board"), connectTag),
-    h("p", { class: "soft" }, "Builds the identity into the firmware, flashes the board over USB and follows its log until it has told FLEX+ that it started."),
-    portChoice(), h("div", { class: "buttons" }, connectButton, stop), waiting, connectProblem, connectLog);
+  const connectSection = h("section", {}, h("div", { class: "head" }, h("h2", {}, `4. Connect the ${it()}`), connectTag),
+    h("p", { class: "soft" }, shelly ? "Puts the certificate and the key on the Shelly, points it at FLEX+'s broker, restarts it and waits until it is connected. What the local test left on it is removed."
+      : "Builds the identity into the firmware, flashes the board over USB and follows its log until it has told FLEX+ that it started."),
+    shelly ? hostChoice() : portChoice(), h("div", { class: "buttons" }, connectButton, stop), waiting, connectProblem, connectLog);
   if (device.job) {
     api(`jobs/${device.job}`).then((output) => { if (output.state === "running" && output.name.startsWith("Connect")) followConnect(device.job); }).catch(() => {});
   }
 
   return [
-    ...title("Connect to FLEX+", "You register the board in FLEX+, and FLEX+ gives you its certificate."),
+    ...title("Connect to FLEX+", `You register the ${it()} in FLEX+, and FLEX+ gives you its certificate.`),
     keyChoice, keySection, bundleSection, trySection, connectSection, done.connected && finished(),
   ];
 }
@@ -898,10 +1127,12 @@ function finished() {
   return h("section", {}, h("h2", {}, "Done: check it in FLEX+"),
     h("ol", {},
       h("li", {}, "On the asset, under Sensors, ", h("strong", {}, "Last seen"), " shows a time."),
-      h("li", {}, "If the board took the 60-second interval of step 5, it still holds it. Open the sensor's settings and choose ", h("strong", {}, "Send interval again"), "."),
+      isShelly() ? h("li", {}, "FLEX+ sends the Shelly its reporting interval by itself, usually within a minute.")
+        : h("li", {}, "If the board took the 60-second interval of step 5, it still holds it. Open the sensor's settings and choose ", h("strong", {}, "Send interval again"), "."),
       h("li", {}, "The first report comes at the next multiple of the interval, and has no power yet. ", h("strong", {}, "Status"), " turns Online."),
-      h("li", {}, "Choose ", h("strong", {}, "Live"), " with a load through a clamp, and see its power."),
-      device.relay.on && h("li", {}, "Link the relay: under Actuators choose ", h("strong", {}, "Add actuator"), ", with this device id and switch id 0. See ", link(DOCS + "docs/register-in-flexplus.md#link-a-switch-as-an-actuator", "Link a switch as an actuator"), ".")),
+      h("li", {}, "Choose ", h("strong", {}, "Live"), isShelly() ? " with a load running, and see its power." : " with a load through a clamp, and see its power."),
+      isShelly() && device.channels.length > 0 && h("li", {}, `FLEX+ lists this Shelly's channels by name: ${device.channels.map((channel) => channel.name).join(", ")}. Link each one to the asset it measures.`),
+      device.relay.on && h("li", {}, "Link the relay: under Actuators choose ", h("strong", {}, "Add actuator"), `, with this device id and ${isShelly() ? (device.shelly.switches.length > 1 ? `the switch id of the switch FLEX+ should steer: ${device.shelly.switches.join(" or ")}` : `switch id ${device.shelly.switches[0]}`) : "switch id 0"}. See `, link(DOCS + "docs/register-in-flexplus.md#link-a-switch-as-an-actuator", "Link a switch as an actuator"), ".")),
     h("p", {}, link(DOCS + "docs/check-it-works.md", "Check it works"), " has the rest, and what each failure looks like."),
     note("warn", h("p", {}, "Keep ", h("code", {}, device.folder), " private. It holds the passwords and the private key, also in its build folder. Keep it off shared drives and out of every repository.")),
     h("div", { class: "buttons" }, button("Back to Start", async () => { status = await api("status"); device = null; go(0); }, { class: "main" })));
@@ -909,12 +1140,16 @@ function finished() {
 
 // --------------------------------------------------------------------------------------------
 
-const PAGES = [start, deviceType, connectBoard, electricalData, networkData, check, connectFlexplus];
+const PAGES = {
+  "esp32-ct": [start, deviceType, connectBoard, electricalData, networkData, check, connectFlexplus],
+  shelly: [start, deviceType, findShelly, shellyRelay, shellyNetwork, check, connectFlexplus],
+};
 
 (async () => {
   try {
     status = await api("status");
     document.getElementById("demo").hidden = !status.demo;
+    chosen = memory("chosen") === "shelly" ? "shelly" : "esp32-ct";
     const known = memory("device");
     const last = Number(memory("step") || 0);
     if (known && status.devices.some((item) => item.id === known)) device = await api(`devices/${known}`);

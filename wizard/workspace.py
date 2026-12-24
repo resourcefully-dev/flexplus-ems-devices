@@ -76,7 +76,8 @@ class Workspace:
             raise UserError(f"{file} cannot be read.", status=500)
         if not isinstance(state, dict) or state.get("version") != STATE_VERSION or state.get("id") != device_id:
             raise UserError(f"{file} is not from this version of the wizard.", status=500)
-        return state
+        import shelly  # here: shelly itself imports this module
+        return shelly.upgrade(state)
 
     def save(self, state):
         write_private(self.folder(state["id"]) / STATE_FILE, json.dumps(state, indent=2, ensure_ascii=False) + "\n")
