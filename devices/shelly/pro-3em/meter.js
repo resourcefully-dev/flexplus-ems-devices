@@ -1,5 +1,5 @@
 // FLEX+ meter on the FLEX+ MQTT profile v1 (spec/ in flexplus-ems-devices; the manual beside this
-// file there covers the Shelly). No hoisting; nested anonymous callbacks crash the device. On is reduced.
+// file there covers the Shelly). No hoisting; nested anonymous callbacks crash the device.
 
 let RULES_KEY = "flexplus_rules";
 let CONFIG_KEY = "flexplus_config";
@@ -66,6 +66,11 @@ let savedAt = 0;
 // 5-s check() ticks to the next device_error; 13 is over a minute.
 let quiet = 0;
 let deaf = false;
+// What meters: 0 the three-phase EM, 1 EM1 channels, 2 switches with a meter of their own. On is
+// reduced, but for kind 2, whose relay carries the load it meters: there off is reduced.
+let kind = 0;
+// The channels of kinds 1 and 2: channel i reports under the key c<i + 1>, never added up.
+let n = 0;
 
 function now() {
 	return Shelly.getComponentStatus("sys").unixtime;
@@ -122,9 +127,9 @@ function onDone(_result, code, message) {
 }
 
 // toggle_after: the firmware releases even if the script dies.
-function setSwitch(on, seconds) {
-	let params = { id: rules.switch_id, on: on };
-	if (on) {
+function setSwitch(cut, seconds) {
+	let params = { id: rules.switch_id, on: cut === kind < 2 };
+	if (cut) {
 		params.toggle_after = seconds;
 	}
 	Shelly.call("Switch.Set", params, onDone);
@@ -262,7 +267,7 @@ function heartbeat(command) {
 	}
 }
 
-// A reading the EM status lacks is left out; without power_w the message is skipped.
+// A reading the status lacks is left out; without power_w, or any channel's power, the message is skipped.
 function live() {
 	try {
 		let t = now();
@@ -272,17 +277,27 @@ function live() {
 			watchUntil = 0;
 			return;
 		}
-		let em = Shelly.getComponentStatus("em", 0);
-		let message = { v: 1, ts: t, power_w: em.total_act_power };
-		for (let i = 0; i < 4; i++) {
-			for (let j = 0; j < 3; j++) {
-				let value = em[PHASES[j] + "_" + LIVE[i][0]];
+		let em = kind ? {} : Shelly.getComponentStatus("em", 0);
+		let message = { v: 1, ts: t };
+		let ok = false;
+		for (let j = 0; j < (kind ? n : 3); j++) {
+			if (kind) {
+				em = Shelly.getComponentStatus(kind < 2 ? "em1" : "switch", j) || {};
+			}
+			for (let i = 0; i < 4; i++) {
+				let name = kind > 1 && i < 1 ? "apower" : LIVE[i][0];
+				let value = em[kind ? name : PHASES[j] + "_" + name];
 				if (typeof value === "number") {
-					message[LIVE[i][1] + "_l" + (j + 1)] = value;
+					message[LIVE[i][1] + (kind ? "_c" : "_l") + (j + 1)] = value;
+					ok = ok || (kind > 0 && i < 1);
 				}
 			}
 		}
-		if (typeof message.power_w === "number" && MQTT.isConnected()) {
+		if (!kind) {
+			message.power_w = em.total_act_power;
+			ok = typeof message.power_w === "number";
+		}
+		if (ok && MQTT.isConnected()) {
 			MQTT.publish(topic("live"), JSON.stringify(message), 0, false);
 		}
 	} catch (e) {
@@ -305,31 +320,67 @@ function watch(command) {
 	}
 }
 
-// Average W since the last report, to 0.1 W; null without one before ts or if a counter fell.
+// One meter's three keys under suffix s, the average in W since report p to 0.1 W: null without
+// p or if a counter fell. False, and nothing set, when a counter is no number.
+function put(message, p, s, up, down) {
+	if (typeof up !== "number" || typeof down !== "number") {
+		return false;
+	}
+	let imported = "energy_import_wh" + s;
+	let exported = "energy_export_wh" + s;
+	message[imported] = up;
+	message[exported] = down;
+	let more = up - p[imported];
+	let less = down - p[exported];
+	let watts = ((more - less) * 3600) / (message.ts - p.ts);
+	message["power_w" + s] =
+		more >= 0 && less >= 0 ? Math.round(watts * 10) / 10 : null;
+	return true;
+}
+
+// A channel that cannot be read is left out; the EM's report needs its phases and totals all.
 function sample(ts) {
-	let data = Shelly.getComponentStatus("emdata", 0) || {};
 	let p = last && last.ts < ts ? last : {};
 	let message = { v: 1, ts: ts };
-	for (let i = 0; i < 4; i++) {
-		let s = SERIES[i];
-		let imported = "energy_import_wh" + s[2];
-		let exported = "energy_export_wh" + s[2];
-		if (typeof data[s[0]] !== "number" || typeof data[s[1]] !== "number") {
-			failed("report", "no emdata");
-			return;
+	let got = 0;
+	let c = kind ? null : Shelly.getComponentStatus("emdata", 0) || {};
+	for (let i = 0; i < (kind ? n : 4); i++) {
+		let s = SERIES[kind ? 0 : i];
+		if (kind) {
+			c = Shelly.getComponentStatus(kind < 2 ? "em1data" : "switch", i) || {};
 		}
-		message[imported] = data[s[0]];
-		message[exported] = data[s[1]];
-		let up = message[imported] - p[imported];
-		let down = message[exported] - p[exported];
-		let watts = ((up - down) * 3600) / (ts - p.ts);
-		message["power_w" + s[2]] =
-			up >= 0 && down >= 0 ? Math.round(watts * 10) / 10 : null;
+		let a = c.aenergy || {};
+		let r = c.ret_aenergy || {};
+		let up = kind > 1 ? a.total : c[kind ? "total_act_energy" : s[0]];
+		let down = kind > 1 ? r.total : c[kind ? "total_act_ret_energy" : s[1]];
+		if (put(message, p, kind ? "_c" + (i + 1) : s[2], up, down)) {
+			got++;
+		}
+	}
+	if (got < (kind ? 1 : 4)) {
+		failed("report", "no emdata");
+		return;
 	}
 	if (MQTT.isConnected()) {
 		MQTT.publish(topic("telemetry"), JSON.stringify(message), 1, false);
 	}
 	last = message;
+}
+
+// What a device with channels is and what each channel is called, by the name its component has
+// on the device. Follows the start states, a reconnect's state and a config's answer.
+function sendInfo() {
+	if (!kind || !MQTT.isConnected()) {
+		return;
+	}
+	let d = Shelly.getDeviceInfo();
+	let type = kind < 2 ? "em1" : "switch";
+	let message = { v: 1, ts: now(), model: d.app, fw: d.ver };
+	for (let i = 0; i < n; i++) {
+		let config = Shelly.getComponentConfig(type, i) || {};
+		message["name_c" + (i + 1)] = (config.name || type + " " + i).slice(0, 32);
+	}
+	MQTT.publish(topic("info"), JSON.stringify(message), 1, false);
 }
 
 // A report carries the multiple it is for, also when its timer fires late.
@@ -374,6 +425,7 @@ function configure(command) {
 	interval = seconds;
 	armReport();
 	publishState("config", command.id);
+	sendInfo();
 }
 
 // [reason, rule] for the first rule of r that is no whole number, out of BOUNDS or a switch the
@@ -410,6 +462,10 @@ function setRules(command) {
 		stop();
 	}
 	rules = next;
+	// A metering switch carries its load: off until now, it would leave the load without power.
+	if (kind > 1 && !reduced) {
+		setSwitch(false, 0);
+	}
 	publishState("rules", command.id, "rules", next);
 }
 
@@ -456,7 +512,7 @@ function onCommand(_topic, message) {
 function onStatus(event) {
 	try {
 		let mine = reduced && event.component === "switch:" + rules.switch_id;
-		if (mine && event.delta.output === false) {
+		if (mine && event.delta.output === kind > 1) {
 			release(releaseReason(now()) || "switch_off");
 		}
 	} catch (e) {
@@ -475,6 +531,7 @@ function onConnect() {
 		deaf = false;
 		if (lastState !== null) {
 			MQTT.publish(topic("state"), lastState, 1, true);
+			sendInfo();
 		}
 	} catch (e) {
 		failed("onConnect", e);
@@ -506,6 +563,7 @@ function onConfig(result, code) {
 			interval = config.report_interval_seconds;
 			armReport();
 		}
+		sendInfo();
 	} catch (e) {
 		failed("onConfig", e);
 	}
@@ -537,10 +595,44 @@ function onDay(result, code) {
 	}
 }
 
+// A component the device lacks answers null; a firmware that throws instead means the same.
+function has(type, id) {
+	try {
+		return Shelly.getComponentStatus(type, id);
+	} catch (_e) {
+		return null;
+	}
+}
+
+// Sets kind and n; false when the device meters nothing this script reads.
+function detect() {
+	if (has("em", 0)) {
+		return true;
+	}
+	kind = 1;
+	while (n < 16 && has("em1data", n)) {
+		n++;
+	}
+	if (n < 1) {
+		kind = 2;
+		let s = has("switch", 0) || {};
+		while (n < 16 && s.aenergy) {
+			n++;
+			s = has("switch", n) || {};
+		}
+	}
+	return n > 0;
+}
+
 function onMqttConfig(result, code) {
 	try {
-		if (code !== 0 || !result.topic_prefix) {
-			print("flexplus: no MQTT topic prefix");
+		let fault =
+			code !== 0 || !result.topic_prefix ? "no MQTT topic prefix" : null;
+		if (fault === null && !detect()) {
+			fault = "no meter";
+		}
+		if (fault !== null) {
+			print("flexplus: " + fault);
 			Shelly.call("Script.Stop", { id: Shelly.getCurrentScriptId() });
 			return;
 		}
