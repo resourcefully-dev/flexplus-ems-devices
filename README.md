@@ -16,7 +16,8 @@ in FLEX+.
 | Device | What FLEX+ gets | How | Manual |
 |---|---|---|---|
 | Shelly Pro 3EM, with or without its Switch add-on | A three-phase meter, and one on/off switch with the add-on | Two scripts that run on the meter itself | [devices/shelly/pro-3em](devices/shelly/pro-3em/README.md) |
-| An ESP32 with one to three CT clamps, on ESPHome, with or without a relay | A meter, with each clamp as a phase, and one on/off switch with the relay | An ESPHome configuration flashed onto the board | [devices/esphome/ct-clamp](devices/esphome/ct-clamp/README.md) |
+| Shelly Pro EM-50, and Shellys that are a switch with a meter, such as the Plus 1PM and Plus 2PM | A meter with a channel per input or per switch, each linked to its own asset, and one on/off switch | The same two scripts | [devices/shelly/pro-3em](devices/shelly/pro-3em/README.md#other-shellys) |
+| An ESP32 with up to six CT clamps, on ESPHome, with or without a relay | A meter with the clamps as the phases of one connection, or with each clamp as a channel of its own, and one on/off switch with the relay | An ESPHome configuration flashed onto the board | [devices/esphome/ct-clamp](devices/esphome/ct-clamp/README.md) |
 | Any device built to the profile | A meter, a meter with one switch, or a battery | The vendor's own firmware | [spec](spec/README.md) |
 
 More brands will follow, each in a folder of its own under `devices/`.
@@ -28,12 +29,15 @@ More brands will follow, each in a folder of its own under `devices/`.
 2. **[Check your device locally](docs/check-your-device.md)** against a broker on your own
    computer, before it goes anywhere near FLEX+. FLEX+ has no test environment for outside
    devices, so this is where mistakes are cheap.
-3. **[Register it in FLEX+](docs/register-in-flexplus.md).** You create the hub and the asset,
-   add the device as a sensor, and download its certificate bundle.
+3. **[Register it in FLEX+](docs/register-in-flexplus.md).** You add the device on the
+   project's Devices page with **Add device**, and download its certificate bundle. Linking it
+   to the asset it measures is a step of its own, after it reports.
 4. **[Connect it to FLEX+](docs/connect-to-flexplus.md)** with that bundle: the broker
    endpoint, the TLS settings, the client id and the topics.
-5. **[Check it works](docs/check-it-works.md)** in the FLEX+ app: Last seen, the live view, and
-   what the common failures look like.
+5. **[Check it works](docs/check-it-works.md)** in the FLEX+ app, on the device's page: Last
+   seen, the live view, and what the common failures look like. Then
+   [link it](docs/register-in-flexplus.md#3-link-the-device-to-its-asset), or each of its
+   channels, to the asset it measures.
 
 **For an ESP32 with CT clamps, the quick route is the [setup wizard](wizard/README.md)**: a page in
 your browser that does steps 2 to 4 with you, from the board plugged in over USB to FLEX+.
@@ -48,7 +52,7 @@ own hotspot, to FLEX+. [The Shelly's manual](devices/shelly/pro-3em/README.md) w
 | Path | What it holds |
 |---|---|
 | `docs/` | The four guides of the steps above: [check your device](docs/check-your-device.md), [register in FLEX+](docs/register-in-flexplus.md), [connect to FLEX+](docs/connect-to-flexplus.md) and [check it works](docs/check-it-works.md). They hold for every device |
-| `devices/` | One folder per brand and model, with the manual and the scripts that go on the device: [Shelly Pro 3EM](devices/shelly/pro-3em/README.md), [ESP32 CT clamp sensor](devices/esphome/ct-clamp/README.md) |
+| `devices/` | One folder per brand and model, with the manual and the scripts that go on the device: [Shelly Pro 3EM and other Shellys](devices/shelly/pro-3em/README.md), [ESP32 CT clamp sensor](devices/esphome/ct-clamp/README.md) |
 | [`spec/`](spec/README.md) | The FLEX+ MQTT profile, version 1, in chapters: [common rules](spec/common-rules.md), [meters and switches](spec/meters-and-switches.md), [storage devices](spec/storage-devices.md) and a [conformance checklist](spec/conformance-checklist.md) |
 | [`wizard/`](wizard/README.md) | The setup wizard for the ESP32 and for a Shelly, a page in your browser |
 | `tools/` | Scripts for the maintainers of this repository: [`check-shelly-scripts.sh`](tools/check-shelly-scripts.sh) keeps the Shelly scripts equal to their source, [`build-site.sh`](tools/build-site.sh) builds the documentation site |
@@ -71,7 +75,8 @@ Every pull request runs that build.
 Each device connects with its own certificate and private key. You get them from FLEX+ when
 you register the device, never from this repository: no credentials, keys or certificates are
 ever committed here. [Register in FLEX+](docs/register-in-flexplus.md#keep-the-key-safe) says
-how to keep a key safe and what to do when one is lost.
+how to keep a key safe and what to do when one is lost: the device gets a new certificate and
+keeps its device id.
 
 ## Versions
 
