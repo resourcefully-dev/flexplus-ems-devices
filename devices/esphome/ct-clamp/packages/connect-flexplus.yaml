@@ -2,6 +2,11 @@
 # The values come from the bundle FLEX+ issued; bundle-to-secrets.py writes them into
 # secrets.yaml. See "Connect to FLEX+" in README.md.
 
+# What the board stored of the test broker's commands, the test interval and rules, it forgets
+# when it comes here: it then asks FLEX+ for its registered interval by itself.
+substitutions:
+  flexplus_settings: flexplus
+
 mqtt:
   broker: !secret flexplus_endpoint
   port: 8883

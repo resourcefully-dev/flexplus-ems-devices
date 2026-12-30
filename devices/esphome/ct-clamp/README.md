@@ -1,6 +1,6 @@
 # ESP32 CT clamp sensor (ESPHome) on FLEX+
 
-How to take an ESP32 board with one to three CT clamps from your desk to a meter that reports
+How to take an ESP32 board with CT clamps from your desk to a meter that reports
 to FLEX+. The board runs [ESPHome](https://esphome.io/), and this folder holds its
 configuration: ESPHome reads the clamps, and a small C++ file speaks the
 [FLEX+ MQTT profile](../../../spec/README.md), version 1, to FLEX+'s broker with the board's own
@@ -9,7 +9,9 @@ certificate.
 **The quick route is the [setup wizard](../../../wizard/README.md)**, a page in your browser that does
 steps 2 to 6 below with you. This manual is the route by hand, and explains what the wizard does.
 
-To FLEX+ the board is a **meter**: it reports energy and power, and serves the live view. With a
+To FLEX+ the board is a **meter**: it reports energy and power, serves the live view, and says
+what it is in an info message. Its clamps are either the phases of one connection, or a circuit
+each, which FLEX+ shows as separate [channels](../../../spec/common-rules.md#channels). With a
 relay on one of its pins it is a **meter with one switch**, which FLEX+ may use to take a load
 off for a while. The relay is optional. Without one, the board refuses commands to a switch it
 does not have.
@@ -25,10 +27,10 @@ You test it in two stages, so a mistake shows up where it is cheap:
 | File | What it does |
 |---|---|
 | [`flexplus-ct.yaml`](flexplus-ct.yaml) | Your board: its device id, and a list of the parts below it uses. The only YAML you edit; the lines to change are marked `EDIT` and `OPTIONAL` |
-| [`flexplus_profile.h`](flexplus_profile.h) | The profile: reports on a fixed clock, the live view, the answers to every command, the relay's rules, what is kept across a restart |
+| [`flexplus_profile.h`](flexplus_profile.h) | The profile: reports on a fixed clock, in phases or in channels, the live view, the info message, the answers to every command, the relay's rules, what is kept across a restart |
 | [`packages/board.yaml`](packages/board.yaml) | The ESP32 itself: its names, its log, its Wi-Fi network and its hotspot |
 | [`packages/flexplus-profile.yaml`](packages/flexplus-profile.yaml) | Wires the profile to the clock, the MQTT client and a once-a-second schedule |
-| [`packages/ct-clamp.yaml`](packages/ct-clamp.yaml) | One clamp: the ADC pin, the current, its calibration |
+| [`packages/ct-clamp.yaml`](packages/ct-clamp.yaml) | One clamp: the ADC pin, the current, its calibration, and its channel's key and name |
 | [`packages/connect-local.yaml`](packages/connect-local.yaml) | The broker on your computer: plain MQTT, port 1883 |
 | [`packages/connect-flexplus.yaml`](packages/connect-flexplus.yaml) | FLEX+'s broker: MQTT over TLS, port 8883, with the board's certificate |
 | [`packages/switch.yaml`](packages/switch.yaml) | Optional: a relay that FLEX+ may switch |
@@ -44,7 +46,7 @@ You test it in two stages, so a mistake shows up where it is cheap:
 
 - An ESP32 development board (the configuration is for `esp32dev`, the common ESP32-WROOM
   boards) and a USB cable.
-- One to three CT clamps with a voltage output circuit: an SCT-013 with its burden resistor and
+- One to six CT clamps with a voltage output circuit: an SCT-013 with its burden resistor and
   a mid-point bias, or a ready-made clamp board, each on one of the ESP32's ADC1 pins.
 - For switching: a relay board whose input works on the ESP32's 3.3 V, and a contactor for the
   circuit it switches.
@@ -75,17 +77,26 @@ Each clamp's circuit goes to one ADC1 pin: GPIO32, 33, 34, 35, 36 or 39. Do not 
 (GPIO0, 2, 4, 12 to 15, 25 to 27): they stop working once Wi-Fi is on. The configuration uses
 GPIO39 for the first clamp, then GPIO34 and GPIO35.
 
-**How many clamps.** The profile has a total and three phases, so a board carries at most three
-clamps, and FLEX+ shows them as L1, L2 and L3:
+**How many clamps, and what they are on.** The board reports in one of two forms, which you
+choose with `report_form` in step 2:
 
-| What you measure | Clamps | FLEX+ shows |
-|---|---|---|
-| A single-phase connection or one circuit | One, `phase: "1"` | The total, and L1 equal to it |
-| A three-phase connection | One per phase, `phase: "1"`, `"2"` and `"3"` | Each phase, and their sum as the total |
-| Two or three separate circuits | One per circuit | Each circuit as L1 to L3, and their sum as the total |
+| What you measure | `report_form` | Clamps | FLEX+ shows |
+|---|---|---|---|
+| A single-phase connection or one circuit | `phases` | One, `clamp: "1"` | One meter: the total, and L1 equal to it |
+| A three-phase connection | `phases` | One per phase, `clamp: "1"`, `"2"` and `"3"` | One meter: each phase, and their sum as the total |
+| Circuits that have nothing to do with each other | `channels` | One per circuit, up to six | A channel per clamp, each with its own name, readings and link to an asset |
 
-Circuits that should show as separate meters in FLEX+ need a board each, each with its own
-device id and certificate: one board is one MQTT connection, which is one device in FLEX+.
+With `channels` the board sends no total: FLEX+ adds nothing up, and each channel is linked to
+the asset whose circuit it measures. The six are the ESP32's free ADC1 pins; the profile itself
+allows a device 16 channels.
+
+**A channel's key.** Each channel has a key, `key` in step 2, which is part of every message:
+1 to 8 lower-case letters and digits, starting with a letter, and never `l1`, `l2` or `l3`. `c1`,
+`c2` and so on do. A key belongs to one circuit for as long as the board lives. Changing a
+channel's `name` is a rename, and FLEX+ follows it. When you move a clamp to **another**
+circuit, give it a key the board never used: FLEX+ then starts a new channel for it, and the
+old one keeps its readings. A key that is used again for another circuit would put two
+circuits' readings into one history.
 
 ### Wire the relay
 
@@ -173,11 +184,27 @@ board switches the coil of a contactor, and the contactor switches the circuit.
     and then the driver for the board's USB chip (see [What you need](#what-you-need)). With more
     than one board plugged in, give the port: `python3 find-device-id.py /dev/cu.usbserial-0001`.
 
-3. Set `mains_voltage` (230 in most of Europe), and list your clamps under `packages`: one
-   `clamp_` entry per clamp, with its `phase` and its `adc_pin`. Uncomment the entries for a
-   second and a third clamp. To call a clamp by its circuit in the board's log and in Home
-   Assistant, add its name under `vars`, for example `circuit: "Kitchen"`. FLEX+ keeps showing
-   L1 to L3.
+3. Set `mains_voltage` (230 in most of Europe) and `report_form`, `phases` or `channels`, and
+   list your clamps under `packages`: one `clamp_` entry per clamp, with its number `clamp` and
+   its `adc_pin`. Uncomment the entries for a second and a third clamp, and copy one for each
+   further clamp, with the next number and another ADC1 pin.
+
+    With `channels`, give every clamp the two lines marked `CHANNELS`: its `key` and its `name`,
+    which is what FLEX+ calls the channel, 1 to 32 characters. In a name, write a `"` as `\"`,
+    a `\` as `\\`, and do not use `$`.
+
+    ```yaml
+      clamp_1: !include
+        file: packages/ct-clamp.yaml
+        vars:
+          clamp: "1"
+          adc_pin: GPIO39
+          key: c1
+          name: "Heat pump"
+    ```
+
+    To call a clamp by its circuit in the board's log and in Home Assistant, add its name under
+    `vars`, for example `circuit: "Kitchen"`. In the phases form FLEX+ keeps showing L1 to L3.
 
     With a relay, uncomment the `relay` entry at the end of the file too, and set its `relay_pin`
     and `relay_inverted`.
@@ -254,12 +281,23 @@ connected.
 
 1. **At start**, on `<thing>/ems/state`: `no_rules`, because the board holds no rules for a
    switch, then `no_config`, because it holds no reporting interval yet. `ts` is `null` when the
-   board's clock was not set yet at that moment.
+   board's clock was not set yet at that moment. Then, on `<thing>/ems/info`, the info message:
+   what the board is and which firmware it runs.
 
     ```
     esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"no_rules","ts":null}
     esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"no_config","ts":1796633862}
+    esp32-ct-a1b2c3/ems/info {"v":1,"ts":1796633862,"model":"esp32-ct","fw":"2.0.0"}
     ```
+
+    With `channels`, the info message also names every channel under its key:
+
+    ```
+    esp32-ct-a1b2c3/ems/info {"v":1,"ts":1796633862,"model":"esp32-ct","fw":"2.0.0","name_c1":"Heat pump","name_c2":"Car charger"}
+    ```
+
+    The state messages are retained and the info message is not: FLEX+'s broker lets a device
+    retain on its state topic only.
 
 2. **Nothing on any other topic.** ESPHome publishes nothing of its own: no status, no sensor
    states, no logs. At FLEX+ a publish outside `<thing>/` gets the board disconnected.
@@ -275,18 +313,33 @@ mosquitto_pub -h localhost -q 1 -t '<thing>/ems/cmd' -m '{"type":"config","id":"
 
 ```
 esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"config","ts":1796633910,"id":"test-1"}
+esp32-ct-a1b2c3/ems/info {"v":1,"ts":1796633910,"model":"esp32-ct","fw":"2.0.0"}
 ```
 
+The info message follows every `config` the board carries out, also when the interval is the one
+it held: FLEX+ drops an info that arrives before the board is registered, and registering is
+what sends the `config`. A refused `config` (`bad_config`) is not followed by one.
+
 At the next whole minute the first report arrives, with no power yet; from the second on, power
-is the average over the minute. A board with one clamp sends the `_l1` keys as well:
+is the average over the minute. In the phases form a board with one clamp sends the `_l1` keys as
+well:
 
 ```
 esp32-ct-a1b2c3/ems/telemetry {"v":1,"ts":1796633940,"energy_import_wh":12.346,"energy_export_wh":0,"power_w":null,"energy_import_wh_l1":12.346,"energy_export_wh_l1":0,"power_w_l1":null}
 esp32-ct-a1b2c3/ems/telemetry {"v":1,"ts":1796634000,"energy_import_wh":21.546,"energy_export_wh":0,"power_w":552,"energy_import_wh_l1":21.546,"energy_export_wh_l1":0,"power_w_l1":552}
 ```
 
-Put a load through a clamp, a kettle or a heater, and watch `power_w` follow it in the next
-report.
+With `channels` a report holds each channel's three keys and nothing else, so no total:
+
+```
+esp32-ct-a1b2c3/ems/telemetry {"v":1,"ts":1796634000,"energy_import_wh_c1":21.546,"energy_export_wh_c1":0,"power_w_c1":552,"energy_import_wh_c2":3.2,"energy_export_wh_c2":0,"power_w_c2":96}
+```
+
+A channel whose clamp gave no reading for 30 seconds is left out of the report, and comes back
+with its counters and, in its first report, no power. When no channel can be read the board
+sends no report at all.
+
+Put a load through a clamp, a kettle or a heater, and watch its power follow in the next report.
 
 **Ask for the live view**, as FLEX+ does while someone watches:
 
@@ -298,6 +351,12 @@ No state message. For 20 seconds, every 2 seconds, on `<thing>/ems/live`:
 
 ```
 esp32-ct-a1b2c3/ems/live {"v":1,"ts":1796634012,"power_w":2047.5,"power_w_l1":2047.5,"current_a_l1":8.9}
+```
+
+With `channels`, the same per channel and without a total:
+
+```
+esp32-ct-a1b2c3/ems/live {"v":1,"ts":1796634012,"power_w_c1":2047.5,"current_a_c1":8.9,"power_w_c2":96.6,"current_a_c2":0.42}
 ```
 
 **Commands for a switch, on a board without a relay.** It has no switch, and says so:
@@ -354,24 +413,30 @@ because 61 is not one of the allowed intervals, and the board keeps reporting ev
 **Restart and reconnect.**
 
 - Press the board's EN (reset) button. It starts with `no_rules` only, or with `boot` only once
-  it holds rules for its relay: it kept the interval, and the rules. A relay that was on is off.
-  Its counters carry on from where they were, and its first report after the start has no power.
+  it holds rules for its relay: it kept the interval, and the rules. The info message follows.
+  A relay that was on is off. Its counters carry on from where they were, each channel's under
+  its own key, and its first report after the start has no power.
 - Stop Mosquitto with Ctrl-C and start it again. Within a minute the board reconnects and
-  publishes its last state again.
+  publishes its last state again, and then the info message.
 
 When all of this matches, the board does what FLEX+ expects of it. The
 [conformance checklist](../../../spec/conformance-checklist.md) has every rule.
 
 ## 4. Register the board in FLEX+
 
-Follow [Register in FLEX+](../../../docs/register-in-flexplus.md), with these values:
+Follow [Register in FLEX+](../../../docs/register-in-flexplus.md): on the project's **Devices**
+page choose **Add device**, with these values:
 
 | Field | Value for this board |
 |---|---|
-| **Sensor kind** | **FLEX+ MQTT device** |
+| **Device kind** | **FLEX+ MQTT device** |
 | **Device id** | `thing_name` from `flexplus-ct.yaml`, exactly |
+| **Display name** | The name people see in FLEX+ |
 | **Reporting interval** | Five minutes, unless you need another |
 | **Device key** | **Certificate signing request**, made on your computer as below |
+
+Adding the device links it to no asset yet, and raises no alarm while it is silent. You link it
+in [step 7](#link-the-board-to-its-assets), once it reports.
 
 The board takes its key compiled into its firmware, so make the key and the request on the
 computer you flash from, in a folder of its own, for example `~/esphome/flexplus-ct/bundle/`:
@@ -381,7 +446,13 @@ openssl req -new -newkey rsa:2048 -nodes -keyout private-key.pem -out device.csr
 ```
 
 Choose `device.csr` in the dialog and download `certificate.pem`, `AmazonRootCA1.pem` and
-`thing.json` into the same folder. With the `private-key.pem` you made, that is the bundle.
+`thing.json` into the same folder, one by one or with **Download all as ZIP**, which you then
+unpack there. With the `private-key.pem` you made, that is the bundle.
+
+When the board needs a new certificate later, because its identity was revoked, the key was lost
+or the bundle leaked, it keeps its device id: on the device's page in FLEX+ choose **Issue
+identity**, with the same `device.csr` or a new one, and do steps 5 and 6 again with the new
+bundle.
 
 A board with a relay is also linked as an actuator, but only once it is connected: FLEX+ sends
 it the constraints at that moment. That is [step 7](#link-the-relay). Do not link a board without
@@ -434,19 +505,24 @@ show up here.
     -> esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"no_rules","ts":1796640000}
     ```
 
-    A board with a relay says `boot` instead: it kept the rules from your test. FLEX+ replaces
-    them when you link the relay in step 7.
-
-    The board still holds the 60-second interval from your test. FLEX+ sent the registered one
-    when you registered the board, and the board missed it if it was not connected then. In
-    FLEX+, choose **Send interval again**
-    ([Send the interval again](../../../docs/register-in-flexplus.md#send-the-interval-again)),
-    and the log shows it arrive and be answered:
+    The board forgot the 60-second interval and the rules of your test when it started with
+    `connect-flexplus.yaml`: they were the test's, not FLEX+'s. So it also says `no_config`,
+    which asks FLEX+ for the interval it was registered with. FLEX+ answers within a minute, and
+    the log shows the `config` arrive and be answered, with the info message after it:
 
     ```
+    -> esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"no_config","ts":1796640000}
+    -> esp32-ct-a1b2c3/ems/info {"v":1,"ts":1796640000,"model":"esp32-ct","fw":"2.0.0"}
     <- cmd {"type":"config","id":"...","report_interval_seconds":300}
     -> esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"config","ts":1796640060,"id":"..."}
+    -> esp32-ct-a1b2c3/ems/info {"v":1,"ts":1796640060,"model":"esp32-ct","fw":"2.0.0"}
     ```
+
+    If no `config` arrives within a few minutes, choose **Send interval again** on the device's
+    page in FLEX+
+    ([Send the interval again](../../../docs/register-in-flexplus.md#send-the-interval-again)).
+    What the board holds from FLEX+ it keeps across restarts and new firmware, as long as it
+    stays on `connect-flexplus.yaml`.
 
 5. **Keep the key safe.** The key is now in the board's firmware, and also in `secrets.yaml` and
    in ESPHome's build folder `.esphome/` on your computer. Keep that folder private, off shared
@@ -456,19 +532,37 @@ show up here.
 
 ## 7. Check it in FLEX+
 
-On the asset, under **Sensors**:
+On the project's **Devices** page, open the board:
 
-1. **Last seen** shows a time, and **Last state** reads "No constraints on device", which is
-   right for a board without a relay. With one that kept the rules from your test it reads
-   "Started, relay released". After the `config`, it reads "Reporting interval stored".
+1. **Last seen** shows a time, and **Last state** reads "No reporting interval set" until FLEX+
+   has sent the interval, and "Reporting interval stored" after the board answered it. The info
+   message does not move **Last seen**: only reports and state messages do.
 2. **The first report** arrives at the next multiple of the reporting interval on the board's
    clock, :00, :05, :10 and so on for five minutes. It has the energy counters and no power yet;
    power comes from the second report on.
 3. **Status** turns **Online**.
-4. **The live view.** Choose **Live**. With a load through a clamp, its phase shows the power and
-   the current. Voltage and power factor stay empty: the board does not measure them.
+4. **The live view.** Choose **Live**. With a load through a clamp, its phase or its channel
+   shows the power and the current. Voltage and power factor stay empty: the board does not
+   measure them.
+5. **With channels**, the page lists them under **Channels**, by the names from the board's info
+   message. They appear once FLEX+ has received that message, which the board sends after it
+   answered the `config`.
 
 [Check it works](../../../docs/check-it-works.md) has the rest, and what each failure looks like.
+
+### Link the board to its assets
+
+Registering made the device; linking tells FLEX+ what it measures.
+
+- **In the phases form**, open the asset the board measures and choose **Add sensor**, the
+  sensor kind **Device of this project**, and the board.
+- **With channels**, link each channel to the asset whose circuit it measures: on the board's
+  page choose **Link to an asset** next to the channel, or on the asset choose **Add sensor**
+  and pick the channel. Until FLEX+ has the board's info message, **Add sensor** offers the
+  board whole; wait until the channels show.
+
+**Alarm when silent for (min)** is set with the link, and the alarm starts there: a board that is
+registered and not linked raises none.
 
 ### Link the relay
 
@@ -491,6 +585,25 @@ The ceilings are in the firmware, so FLEX+ cannot widen them:
 To test, ask for a short reduction on the actuator in FLEX+ and release it. The relay switches
 on, the contactor acts, and the actuator shows **Reduced**, then **Normal** again.
 
+## From phases to channels
+
+A board that reports phases can be changed to channels: set `report_form: channels`, give every
+clamp a `key` and a `name`, and flash. This is what happens:
+
+- **On the board**, each clamp's energy counter carries on: at its first start with channels,
+  clamp 1's channel starts from the counter of L1, clamp 2's from L2 and clamp 3's from L3. The
+  board keeps the old counters as they were, so going back to `phases` continues from them.
+- **In FLEX+**, the readings the board sent as a total and as L1 to L3 stay with the board,
+  where they are. Every channel starts empty: a channel's history begins with its first report.
+- **The link to the asset.** An asset that was linked to the board has to be linked to one of
+  its channels: the board no longer sends a total for it. Link each channel as
+  [above](#link-the-board-to-its-assets).
+- **The relay** stays with the board, and so does its link as an actuator. Nothing changes
+  there.
+- **The interval and the rules** are kept.
+
+The wizard does the same when you choose "A circuit each" for a board that reported phases.
+
 ## Calibrate the clamps
 
 The calibration in [`packages/ct-clamp.yaml`](packages/ct-clamp.yaml) is for one SCT-013 board.
@@ -499,7 +612,7 @@ energy totals. To make your own:
 
 1. In `packages/board.yaml` set the logger to `level: DEBUG` and flash. The log then shows each
    clamp's raw value: `'L1 current' - Raw AC Value: 0.090A`, or the circuit's name in
-   place of L1.
+   place of L1 (clamp 4 is L4, and so on).
 2. Run loads you can measure with a reference, a clamp meter or a plug-in energy meter, from
    nothing to the most the circuit carries. Note the raw value and the reference current for
    each.
@@ -542,7 +655,7 @@ energy totals. To make your own:
   heat pumps and power supplies it reads high. A meter that measures voltage, such as the
   [Shelly Pro 3EM](../../shelly/pro-3em/README.md), is the choice where accuracy matters.
 - **Energy across a restart.** The counters are written to the board's flash at every report and
-  at a clean restart. After a power cut the board loses the energy since its last report, at
+  at a clean restart, each channel's under its own key. After a power cut the board loses the energy since its last report, at
   most one reporting interval, and the counters carry on from there.
 - **The clock.** The board reports only once NTP has set its clock. ESPHome cannot tell when a
   set clock later loses its time server, so the board keeps reporting on its own clock until it
@@ -557,10 +670,12 @@ energy totals. To make your own:
 | The log shows `[W][mqtt]` lines with a TLS or connection error | The broker refuses the board. Run step 5 again from your computer: when that connects and the board does not, check `thing_name` against `thing.json` and that the board reaches port 8883. See [the certificate is refused](../../../docs/check-it-works.md#the-certificate-is-refused) |
 | The board connects and drops again every few seconds | Another client uses the same device id: a `mosquitto_sub` from step 5 still running, or a second board with the same bundle |
 | Only `-x` lines, never `->` | The board is not connected to the broker. With `connect-local.yaml`, check `local_broker` in `secrets.yaml` and that Mosquitto was started with `local-broker.conf` |
+| In FLEX+ the board's **Last seen** moves, and its channels show nothing | FLEX+ rejects the reports, because the newest info message it has does not declare those channels: it got none, or one from before you added a clamp. Choose **Send interval again** on the device's page: the board sends its info message right after it answers |
+| The log says a channel key or name is not allowed | The `key` or `name` of that clamp breaks the rules of step 2, or two clamps have the same key. That clamp is not reported until it is fixed |
 | State messages arrive but no reports | No interval held (send a `config`), or the clock is not set: the network blocks NTP. The live view refuses with `time_not_synced` in that case too |
 | The live view shows nothing, and the log no `<- cmd` | The board does not get the `watch`: check that `thing_name` is the device id registered in FLEX+ |
 | A `reduce` is answered `no_rules` on a board with a relay | The board holds no rules. At FLEX+, link it as an actuator (step 7). In the local test, send the `rules` first |
 | `rules_above_ceiling` with `"field":"switch_id"` | The `relay` entry in `flexplus-ct.yaml` is still commented out, or the rules name another switch than 0 |
 | The relay is on after a start, and off when reduced | The relay board is active low: set `relay_inverted` to `"true"` |
-| A phase reads 0 with a load on it | The clamp is around the whole cable, or on the wrong pin. With `DEBUG` logging, check its raw value changes with the load |
+| A phase or a channel reads 0 with a load on it | The clamp is around the whole cable, or on the wrong pin. With `DEBUG` logging, check its raw value changes with the load |
 | Power is far off a reference meter | Calibrate the clamp, and check `mains_voltage` |

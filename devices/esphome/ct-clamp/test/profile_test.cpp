@@ -1,7 +1,10 @@
 // Runs flexplus_profile.h on this computer, against stand-ins for the ESPHome APIs it uses
 // (stubs/), and checks every message it sends against the FLEX+ MQTT profile: start, config,
-// reports and their averages, the live view, every command a meter without a switch gets,
-// reconnect, a clock that steps back, a new interval and a restart. Then the same for a board with
+// reports and their averages, the live view, the info message at each moment it is due, every
+// command a meter without a switch gets, reconnect, a clock that steps back, a new interval and a
+// restart. Then a board whose clamps are channels: its info, its reports without a total, a channel
+// left out, the live view, counters kept per key, the counters of the phases form taken over, and
+// what a board forgets when it moves from the test broker to FLEX+. Then the same for a board with
 // a relay: the spec's worked example, every refusal, every fallback rule, the daily count and the
 // minimum gap across a restart, rules changed while reduced, a clock that is lost, goes back or
 // stands still, and a relay switched by something else. Run it with ./run.sh.
@@ -69,6 +72,12 @@ static bool says(const std::vector<mqtt::Msg> &v, const std::string &reason, boo
   return v.size() == 1 && has(v[0], "\"reason\":\"" + reason + "\"") && has(v[0], reduced ? "\"reduced\":true" : "\"reduced\":false") &&
          (id.empty() ? !has(v[0], "\"id\"") : has(v[0], "\"id\":\"" + id + "\"")); }
 static void wipe() { flash.clear(); pending.clear(); since(); }
+// The info message: on its own topic, QoS 1, never retained, with the model and the firmware.
+static bool info(const mqtt::Msg &m) {
+  return m.topic.size() > 9 && m.topic.substr(m.topic.size() - 9) == "/ems/info" && m.qos == 1 && !m.retain && has(m, "\"v\":1,\"ts\":") &&
+         has(m, "\"model\":\"esp32-ct\",\"fw\":\"" + std::string(flexplus::FIRMWARE_VERSION) + "\""); }
+// The answer to a config that was carried out: the state, then the info.
+static bool configured(const std::vector<mqtt::Msg> &v, const std::string &payload) { return v.size() == 2 && is({v[0]}, payload) && info(v[1]); }
 
 static void switch_tests() {
   std::vector<mqtt::Msg> v;
@@ -76,10 +85,11 @@ static void switch_tests() {
   std::cout << "With a relay: the spec's worked example\n";
   {
     wipe(); Board b(1796633862); v = since(); show(v);
-    expect(v.size() == 2 && v[0].payload == R"({"v":1,"reduced":false,"reason":"no_rules","ts":1796633862})" && v[1].payload == R"({"v":1,"reduced":false,"reason":"no_config","ts":1796633862})", "08:57:42 fresh start: no_rules, no_config");
+    expect(v.size() == 3 && v[0].payload == R"({"v":1,"reduced":false,"reason":"no_rules","ts":1796633862})" && v[1].payload == R"({"v":1,"reduced":false,"reason":"no_config","ts":1796633862})" &&
+           info(v[2]) && v[2].payload == std::string(R"({"v":1,"ts":1796633862,"model":"esp32-ct","fw":")") + flexplus::FIRMWARE_VERSION + "\"}", "08:57:42 fresh start: no_rules, no_config, then the info");
     auto until = [&](time_t t) { run(b.m, t - clk.t, 1.0f); since(); };
     until(1796633910);
-    expect(is(b.cmd(R"({"type":"config","id":"6f1c2a4e-8b3d-4c5f-9e7a-0d1b2c3d4e5f","report_interval_seconds":300})"), R"({"v":1,"reduced":false,"reason":"config","ts":1796633910,"id":"6f1c2a4e-8b3d-4c5f-9e7a-0d1b2c3d4e5f"})"), "08:58:30 config");
+    expect(configured(b.cmd(R"({"type":"config","id":"6f1c2a4e-8b3d-4c5f-9e7a-0d1b2c3d4e5f","report_interval_seconds":300})"), R"({"v":1,"reduced":false,"reason":"config","ts":1796633910,"id":"6f1c2a4e-8b3d-4c5f-9e7a-0d1b2c3d4e5f"})"), "08:58:30 config, then the info");
     until(1796634320);
     v = b.cmd(R"({"type":"rules","id":"0b6f3c2e-5d1a-4e8f-9a7b-1c2d3e4f5a60","max_reduce_minutes":30,"min_gap_minutes":15,"daily_cap_minutes":240,"heartbeat_timeout_minutes":3,"switch_id":0})"); show(v);
     expect(is(v, R"({"v":1,"reduced":false,"reason":"rules","ts":1796634320,"id":"0b6f3c2e-5d1a-4e8f-9a7b-1c2d3e4f5a60","rules":{"max_reduce_minutes":30,"min_gap_minutes":15,"daily_cap_minutes":240,"heartbeat_timeout_minutes":3,"switch_id":0}})"), "09:05:20 rules, with the five values in force as integers");
@@ -278,7 +288,7 @@ static void switch_tests() {
   std::cout << "Restarts\n";
   {
     wipe(); { Board b(NOON); b.rules(30, 5, 3, 3); b.beat(); b.reduce(60); b.wait(100, true, v); run(b.m, 30, 1.0f); pending.clear(); }
-    since(); { Board b(clk.t); v = since(); show(v); expect(v.size() == 2 && has(v[0], "\"reason\":\"boot\"") && has(v[1], "no_config"), "valid rules, no interval: boot and no_config");
+    since(); { Board b(clk.t); v = since(); show(v); expect(v.size() == 3 && has(v[0], "\"reason\":\"boot\"") && has(v[1], "no_config") && info(v[2]), "valid rules, no interval: boot and no_config, then the info");
       expect(b.relay.pulses == 0 && !b.relay.on, "the relay stays off");
       expect(says(b.reduce(60), "no_heartbeat", false, "red"), "the heartbeat is not kept: no_heartbeat");
       b.beat(); expect(says(b.reduce(60), "min_gap", false, "red"), "the minimum gap is");
@@ -290,7 +300,7 @@ static void switch_tests() {
       expect(says(b.reduce(600), "min_gap", false, "red"), "cut off while reduced: the gap counts from the last write, at 60 s");
       clk.t++; b.beat(); expect(says(b.reduce(600), "reduce", true, "red"), "299 s after it min_gap, 300 s after it reduce");
       int n = b.wait(400, true, v); expect(n == 120 && says(v, "daily_cap", false, ""), "and 60 s of it counted"); }
-    { since(); Board b(NOON + 43200 + 600); v = since(); expect(v.size() == 2 && says({v[0]}, "boot", false, "") && v[1].topic == "acme-em-0042/ems/telemetry", "rules and interval held: boot only, then the report of this minute");
+    { since(); Board b(NOON + 43200 + 600); v = since(); expect(v.size() == 3 && says({v[0]}, "boot", false, "") && info(v[1]) && v[2].topic == "acme-em-0042/ems/telemetry", "rules and interval held: boot only, then the info, then the report of this minute");
       b.beat(); b.reduce(600); int n = b.wait(400, true, v); expect(n == 180 && says(v, "daily_cap", false, ""), "a count of an earlier day is zero"); }
     // Reset right after the relay moved.
     wipe(); { Board b(NOON); b.rules(30, 5, 240, 3); b.beat(); b.reduce(600); pending.clear(); }
@@ -300,7 +310,7 @@ static void switch_tests() {
     { Board b(NOON + 50 + 299); b.beat(); expect(says(b.reduce(60), "min_gap", false, "red"), "a clean restart stores the reduction up to it"); }
     // Rules in flash that fail the checks.
     flexplus::StoredRules bad{{30, 5, 481, 3, 0}}; wipe(); auto pref = global_preferences->make_preference<flexplus::StoredRules>(fnv1_hash("flexplus_rules"), true); pref.save(&bad); global_preferences->sync();
-    { Board b(NOON); v = since(); expect(v.size() == 2 && has(v[0], "\"reason\":\"no_rules\""), "stored rules above a ceiling count as none"); }
+    { Board b(NOON); v = since(); expect(v.size() == 3 && has(v[0], "\"reason\":\"no_rules\"") && has(v[1], "no_config") && info(v[2]), "stored rules above a ceiling count as none"); }
     // The same flash without the relay: the rules are not the board's any more.
     wipe(); { Board b(NOON); b.rules(30, 5, 240, 3); } since();
     { flexplus::Meter m; m.begin("acme-em-0042", &clk); connect(m); v = since(); expect(has(v[0], "\"reason\":\"no_rules\""), "flashed again without the relay: no_rules");
@@ -312,8 +322,128 @@ static void switch_tests() {
     wipe(); Board b(NOON); b.rules(30, 5, 240, 3); b.beat(); b.reduce(60); since();
     C->connected = false; run(b.m, 70, 1.0f); expect(since().empty() && !b.relay.on, "the relay turns off at until without the broker");
     connect(b.m); v = since(); show(v);
-    expect(says(v, "until_passed", false, "") && has(v[0], "\"ts\":" + std::to_string(NOON + 60)), "and the reconnect tells FLEX+, with the time it happened");
+    expect(v.size() == 2 && says({v[0]}, "until_passed", false, "") && has(v[0], "\"ts\":" + std::to_string(NOON + 60)) && info(v[1]), "and the reconnect tells FLEX+, with the time it happened, and sends the info after it");
   }
+}
+
+// Advance the clock by n seconds with a board of several clamps: clamp i + 1 reads amps[i], and gives no reading below 0.
+static void runc(flexplus::Meter &m, int n, std::vector<float> amps) {
+  for (int i = 0; i < n; i++) { clk.t++; fake_millis += 1000;
+    if (clk.t % 2 == 0) { for (size_t c = 0; c < amps.size(); c++) if (amps[c] >= 0) m.sample((int) c + 1, amps[c], 230); m.live_tick(); }
+    m.tick(); }
+}
+static std::vector<mqtt::Msg> on(const std::vector<mqtt::Msg> &v, const std::string &topic) { std::vector<mqtt::Msg> out; for (auto &x : v) if (x.topic == topic) out.push_back(x); return out; }
+static double number(const mqtt::Msg &m, const std::string &key) { auto at = m.payload.find("\"" + key + "\":"); return at == std::string::npos ? -1 : std::stod(m.payload.substr(at + key.size() + 3)); }
+
+static void channel_tests() {
+  std::vector<mqtt::Msg> v, reps;
+  const std::string T = "acme-ct-0003/ems/";
+  const std::string FW = std::string("\"model\":\"esp32-ct\",\"fw\":\"") + flexplus::FIRMWARE_VERSION + "\"";
+  const std::string NAMES = R"(,"name_c1":"Heat pump","name_c2":"Car charger","name_c3":"Workshop","name_boiler":"Boiler \"2\" Küche"})";
+  auto channels = [](flexplus::Meter &m, const std::string &settings = "") {
+    m.set_channel(1, "c1", "Heat pump");  // before or after begin(): the order does not matter
+    m.begin("acme-ct-0003", &clk, "channels", settings);
+    m.set_channel(2, "c2", "Car charger"); m.set_channel(3, "c3", "Workshop"); m.set_channel(4, "boiler", "Boiler \"2\" Küche"); };
+
+  std::cout << "Channels: the info message\n";
+  wipe(); clk.valid = true; clk.t = 1796637730;
+  flexplus::Meter m; channels(m); connect(m); v = since(); show(v);
+  expect(v.size() == 3 && has(v[0], "\"reason\":\"no_rules\"") && has(v[1], "\"reason\":\"no_config\"") && info(v[2]) && v[2].topic == T + "info" &&
+         v[2].payload == "{\"v\":1,\"ts\":1796637730," + FW + NAMES, "after the start states: every channel's name under its key, four clamps on one board");
+  m.on_command(R"({"type":"config","id":"c1","report_interval_seconds":60})"); v = since(); show(v);
+  expect(v.size() == 2 && has(v[0], "\"reason\":\"config\"") && v[1].payload == "{\"v\":1,\"ts\":1796637730," + FW + NAMES, "right after the answer to config");
+  m.on_command(R"({"type":"config","id":"c2","report_interval_seconds":60})"); v = since();
+  expect(v.size() == 2 && has(v[0], "\"id\":\"c2\"") && info(v[1]), "also when the interval did not change");
+  m.on_command(R"({"type":"config","id":"c3","report_interval_seconds":61})"); v = since();
+  expect(v.size() == 1 && has(v[0], "bad_config"), "not after a config that was refused");
+
+  std::cout << "Channels: reports\n";
+  runc(m, 140, {8, 4, 2, 1}); reps = on(since(), T + "telemetry"); show(reps);
+  expect(reps.size() == 2, "two reports in 140 s");
+  if (reps.size() == 2) {
+    expect(has(reps[0], "\"power_w_c1\":null") && has(reps[0], "\"power_w_boiler\":null") && has(reps[0], "\"energy_import_wh_c1\":") && has(reps[0], "\"energy_export_wh_c1\":0"), "first report: all three keys per channel, null averages");
+    expect(has(reps[1], "\"power_w_c1\":1840") && has(reps[1], "\"power_w_c2\":920") && has(reps[1], "\"power_w_c3\":460") && has(reps[1], "\"power_w_boiler\":230"), "second report: each channel's own average");
+    bool clean = true; for (auto &r : reps) clean = clean && !has(r, "\"power_w\":") && !has(r, "\"energy_import_wh\":") && !has(r, "\"energy_export_wh\":") && !has(r, "_l1\"") && !has(r, "_l2\"") && !has(r, "_l3\"");
+    expect(clean, "no total and no phase key in a report with channels");
+    expect(reps[0].qos == 1 && !reps[0].retain && has(reps[0], "{\"v\":1,\"ts\":1796637780,"), "telemetry QoS 1, not retained, on the interval's clock");
+  }
+  // Clamp 3 stops giving readings: its channel is left out, and comes back with a null average.
+  runc(m, 60, {8, 4, 2, 1}); since();
+  double c3_before = 0;
+  runc(m, 180, {8, 4, -1, 1}); reps = on(since(), T + "telemetry"); show(reps);
+  expect(reps.size() == 3 && !has(reps[1], "_c3\"") && !has(reps[2], "_c3\"") && has(reps[2], "\"power_w_c1\":1840"), "a channel that cannot be read is left out, the others go on");
+  if (!reps.empty() && has(reps[0], "_c3\"")) c3_before = number(reps[0], "energy_import_wh_c3");
+  runc(m, 120, {8, 4, 2, 1}); reps = on(since(), T + "telemetry"); show(reps);
+  expect(reps.size() == 2 && has(reps[0], "\"power_w_c3\":null") && number(reps[0], "energy_import_wh_c3") >= c3_before && has(reps[0], "\"power_w_c1\":1840"), "back again: counters, and a null average in the first report after the gap");
+  expect(reps.size() == 2 && has(reps[1], "\"power_w_c3\":460"), "and its average from the report after that");
+  runc(m, 180, {-1, -1, -1, -1}); v = since(); reps = on(v, T + "telemetry");
+  expect(reps.size() <= 1 && (reps.empty() || has(reps[0], "\"ts\":")) && on(v, T + "state").empty(), "no channel readable: no report, and no state message about it");
+  runc(m, 60, {-1, -1, -1, -1}); expect(on(since(), T + "telemetry").empty(), "and none for as long as that lasts");
+  runc(m, 130, {8, 4, 2, 1}); reps = on(since(), T + "telemetry");
+  expect(reps.size() == 2 && has(reps[0], "\"power_w_c1\":null") && has(reps[1], "\"power_w_c1\":1840"), "readings back: null first, then the average");
+
+  std::cout << "Channels: the live view\n";
+  runc(m, clk.t % 2 ? 12 : 13, {8, 4, -1, 1}); since();  // clamp 3 gives no reading for longer than the live view waits
+  m.on_command(R"({"type":"watch","seconds":6,"id":"live-1"})"); expect(since().empty(), "no state message for a valid watch");
+  runc(m, 10, {8, 4, -1, 1}); auto lives = on(since(), T + "live"); show(lives);
+  bool live_ok = lives.size() == 3; for (auto &x : lives) live_ok = live_ok && x.qos == 0 && !x.retain && has(x, "\"power_w_c1\":1840") && has(x, "\"current_a_c1\":8") && has(x, "\"power_w_boiler\":230") && !has(x, "\"power_w\":") && !has(x, "_l1\"");
+  expect(live_ok, "live: QoS 0, power and current per channel, no total, no phase key");
+  expect(!lives.empty() && !has(lives.back(), "_c3\""), "a channel without a fresh reading is left out of the live message");
+
+  std::cout << "Channels: reconnect and restart\n";
+  C->connected = false; runc(m, 5, {8, 4, 2, 1}); since();
+  connect(m); v = since(); show(v);
+  expect(v.size() == 2 && v[0].retain && v[0].topic == T + "state" && v[1].payload.find(NAMES) != std::string::npos && info(v[1]), "reconnect: the last state again, then the info");
+  runc(m, 60, {8, 4, 2, 1}); reps = on(since(), T + "telemetry");
+  double c1 = reps.empty() ? -1 : number(reps.back(), "energy_import_wh_c1"), c2 = reps.empty() ? -1 : number(reps.back(), "energy_import_wh_c2");
+  { // The clamps swapped on the pins: a counter stays with its key, not with its clamp.
+    flexplus::Meter n; n.begin("acme-ct-0003", &clk, "channels"); n.set_channel(1, "c2", "Car charger"); n.set_channel(2, "c1", "Heat pump"); n.set_channel(3, "c9", "New circuit");
+    connect(n); v = since();
+    expect(v.size() == 2 && has(v[0], "no_rules") && info(v[1]) && has(v[1], "\"name_c9\":\"New circuit\"") && !has(v[1], "name_c3"), "restart with the interval held: no_rules, then the info with the channels of now");
+    runc(n, 61, {0, 0, 0}); reps = on(since(), T + "telemetry"); show(reps);
+    expect(reps.size() == 1 && c1 > c2 && c2 > 0 && number(reps[0], "energy_import_wh_c1") == c1 && number(reps[0], "energy_import_wh_c2") == c2, "counters carry on per key across a restart");
+    expect(reps.size() == 1 && number(reps[0], "energy_import_wh_c9") == 0, "a key never used before starts at 0");
+  }
+
+  std::cout << "Channels: keys and names FLEX+ would refuse\n";
+  { wipe(); flexplus::Meter n; n.begin("acme-ct-0003", &clk, "channels");
+    n.set_channel(1, "l1", "Phase"); n.set_channel(2, "C2", "Upper"); n.set_channel(3, "toolongkey", "Long"); n.set_channel(4, "1c", "Digit first");
+    n.set_channel(5, "ok", std::string(33, 'x')); n.set_channel(6, "tab", "a\tb"); n.set_channel(7, "good", std::string(31, 'x') + "é"); n.set_channel(8, "good", "Twice");
+    connect(n); v = since();
+    expect(v.size() == 3 && v[2].payload == "{\"v\":1,\"ts\":" + std::to_string(clk.t) + "," + FW + ",\"name_good\":\"" + std::string(31, 'x') + "é\"}", "l1, upper case, 9 characters, a digit first, 33 characters, a control character, a key twice: not declared; 32 characters with an accent are");
+    n.on_command(R"({"type":"config","id":"c","report_interval_seconds":60})"); since();
+    runc(n, 61, {1, 1, 1, 1, 1, 1, 1, 1}); reps = on(since(), T + "telemetry");
+    expect(reps.size() == 1 && has(reps[0], "power_w_good") && !has(reps[0], "_l1\"") && !has(reps[0], "_ok\"") && !has(reps[0], "_tab\""), "and not reported"); }
+
+  std::cout << "From phases to channels\n";
+  { wipe(); double l1 = 0, l2 = 0;
+    { flexplus::Meter p; p.begin("acme-ct-0003", &clk); connect(p); p.on_command(R"({"type":"config","id":"c","report_interval_seconds":60})");
+      runc(p, 130, {8, 4}); reps = on(since(), T + "telemetry"); l1 = number(reps.back(), "energy_import_wh_l1"); l2 = number(reps.back(), "energy_import_wh_l2");
+      expect(reps.size() >= 2 && l1 > l2 && l2 > 0 && has(reps.back(), "\"power_w\":2760"), "a board in the phases form holds counters for L1 and L2"); }
+    { flexplus::Meter c; c.begin("acme-ct-0003", &clk, "channels"); c.set_channel(1, "c1", "Heat pump"); c.set_channel(2, "c2", "Car charger"); c.set_channel(4, "c4", "Boiler"); connect(c);
+      runc(c, 61, {0, 0, 0, 0}); reps = on(since(), T + "telemetry"); show(reps);
+      expect(reps.size() == 1 && number(reps[0], "energy_import_wh_c1") == l1 && number(reps[0], "energy_import_wh_c2") == l2 && number(reps[0], "energy_import_wh_c4") == 0, "its first start with channels: each clamp's counter carries on from its phase's");
+      runc(c, 60, {8, 4, 0, 0}); since(); }
+    { flexplus::Meter c; c.begin("acme-ct-0003", &clk, "channels"); c.set_channel(1, "c7", "Moved"); c.set_channel(2, "c2", "Car charger"); connect(c);
+      runc(c, 61, {0, 0}); reps = on(since(), T + "telemetry");
+      expect(reps.size() == 1 && number(reps[0], "energy_import_wh_c7") == 0 && number(reps[0], "energy_import_wh_c2") > l2, "only once: a key that comes later starts at 0, whatever its phase held"); }
+    { flexplus::Meter p; p.begin("acme-ct-0003", &clk); connect(p); runc(p, 61, {0, 0}); reps = on(since(), T + "telemetry");
+      expect(reps.size() == 1 && number(reps[0], "energy_import_wh_l1") == l1 && number(reps[0], "energy_import_wh_l2") == l2, "the counters of the phases form are left as they were"); } }
+
+  std::cout << "From the test broker to FLEX+\n";
+  { bool relay = false; auto start = [&](flexplus::Meter &b, const std::string &settings) { b.set_switch([&](bool on_) { relay = on_; }); b.begin("acme-ct-0003", &clk, "phases", settings); connect(b); return since(); };
+    const char *config = R"({"type":"config","id":"c","report_interval_seconds":60})";
+    const char *rules = R"({"type":"rules","id":"r","max_reduce_minutes":30,"min_gap_minutes":5,"daily_cap_minutes":240,"heartbeat_timeout_minutes":3,"switch_id":0})";
+    wipe(); { flexplus::Meter b; start(b, "local"); b.on_command(config); b.on_command(rules); since(); }
+    { flexplus::Meter b; v = start(b, "local"); expect(v.size() == 2 && has(v[0], "\"reason\":\"boot\"") && info(v[1]), "restart on the test broker: the test interval and rules are held"); }
+    { flexplus::Meter b; v = start(b, "flexplus"); show(v); expect(v.size() == 3 && has(v[0], "\"reason\":\"no_rules\"") && has(v[1], "\"reason\":\"no_config\"") && info(v[2]), "first start at FLEX+: both forgotten, so the board asks for its interval with no_config"); }
+    { flexplus::Meter b; v = start(b, "flexplus"); expect(v.size() == 3 && has(v[0], "no_rules") && has(v[1], "no_config"), "and they stay forgotten at the next start");
+      b.on_command(config); b.on_command(rules); since(); }
+    { flexplus::Meter b; v = start(b, "flexplus"); expect(v.size() == 2 && has(v[0], "\"reason\":\"boot\""), "what FLEX+ sent is held across restarts"); }
+    { flexplus::Meter b; v = start(b, "local"); expect(v.size() == 3 && has(v[1], "no_config"), "back to the test broker: forgotten again"); }
+    wipe(); { flexplus::Meter b; start(b, ""); b.on_command(config); since(); }
+    { flexplus::Meter b; v = start(b, "flexplus"); expect(v.size() == 2 && has(v[0], "no_rules") && info(v[1]), "a board from before this firmware keeps its interval: it may be in use at FLEX+"); } }
+  wipe();
 }
 
 int main() {
@@ -324,7 +454,8 @@ int main() {
   // As ESPHome connects: nothing goes out from on_connect itself, and nothing is lost.
   C->connected = false; m.on_connect(); m.tick(); expect(since().empty(), "nothing is sent before the client is connected");
   C->connected = true; m.tick(); auto v = since(); show(v);
-  expect(v.size() == 2 && has(v[0], "\"reason\":\"no_rules\"") && has(v[1], "\"reason\":\"no_config\""), "no_rules then no_config");
+  expect(v.size() == 3 && has(v[0], "\"reason\":\"no_rules\"") && has(v[1], "\"reason\":\"no_config\""), "no_rules then no_config, then the info");
+  expect(v.size() == 3 && info(v[2]) && v[2].topic == T + "info" && has(v[2], "\"ts\":null") && !has(v[2], "name_"), "info: QoS 1, not retained, ts null, no channel names in the phases form");
   expect(v[0].topic == T + "state" && v[0].qos == 1 && v[0].retain && has(v[0], "\"ts\":null") && has(v[0], "\"v\":1,"), "state: retained, QoS 1, ts null, v integer");
   m.on_command("{\"type\":\"watch\",\"seconds\":10,\"id\":\"w0\"}"); v = since(); show(v);
   expect(v.size() == 1 && has(v[0], "time_not_synced") && has(v[0], "\"id\":\"w0\""), "watch without clock: time_not_synced");
@@ -337,7 +468,7 @@ int main() {
 
   std::cout << "config 60\n";
   m.on_command("{\"type\":\"config\",\"id\":\"test-1\",\"report_interval_seconds\":60}"); v = since(); show(v);
-  expect(v.size() == 1 && has(v[0], "\"reason\":\"config\"") && has(v[0], "\"id\":\"test-1\""), "config answered with id");
+  expect(v.size() == 2 && has(v[0], "\"reason\":\"config\"") && has(v[0], "\"id\":\"test-1\"") && info(v[1]), "config answered with id, and the info right after the answer");
   run(m, 130, 8.0f); v = since();
   std::vector<mqtt::Msg> reps; for (auto &x : v) if (x.topic == T + "telemetry") reps.push_back(x);
   show(reps);
@@ -380,7 +511,9 @@ int main() {
     {"{\"type\":\"config\",\"id\":\"c60f\",\"report_interval_seconds\":60.0}", "\"reason\":\"config\"", "\"id\":\"c60f\""},
   };
   for (auto &c : cases) { m.on_command(c.cmd); v = since();
-    bool ok = v.size() == 1 && has(v[0], c.want) && has(v[0], c.also);
+    // Only a config that was carried out is followed by the info, also when the interval is the one held.
+    bool carried_out = std::string(c.want) == "\"reason\":\"config\"";
+    bool ok = v.size() == (carried_out ? 2u : 1u) && has(v[0], c.want) && has(v[0], c.also) && (!carried_out || info(v[1]));
     if (std::string(c.cmd).find("\"id\":") == std::string::npos || std::string(c.cmd).find("\"id\":12") != std::string::npos || std::string(c.cmd).find("123x") != std::string::npos) ok = ok && !has(v[0], "\"id\"");
     expect(ok, std::string(c.cmd).substr(0, 60) + " -> " + (v.empty() ? "nothing" : v[0].payload)); }
   m.on_command("{\"type\":\"heartbeat\",\"ts\":1796634000}"); v = since();
@@ -390,7 +523,7 @@ int main() {
   C->connected = false; run(m, 61, 8.0f); v = since();
   expect(v.empty(), "nothing goes out while disconnected (report dropped)");
   connect(m); v = since(); show(v);
-  expect(v.size() == 1 && v[0].retain && has(v[0], "\"id\":\"c60f\""), "last state republished, retained, as it was");
+  expect(v.size() == 2 && v[0].retain && has(v[0], "\"id\":\"c60f\"") && info(v[1]), "last state republished, retained, as it was, then the info");
   run(m, 60, 8.0f); v = since(); reps.clear(); for (auto &x : v) if (x.topic == T + "telemetry") reps.push_back(x); show(reps);
   expect(reps.size() == 1 && has(reps[0], "\"power_w\":1840"), "report after a dropped one averages over the gap");
 
@@ -406,10 +539,11 @@ int main() {
   std::cout << "Restart\n";
   double before = std::stod(reps.back().payload.substr(reps.back().payload.find("energy_import_wh\":") + 18));
   flexplus::Meter m2; m2.begin("esp32-ct-0001", &clk); connect(m2); v = since(); show(v);
-  expect(v.size() == 1 && has(v[0], "\"reason\":\"no_rules\""), "start with a stored interval: no_rules only");
+  expect(v.size() == 2 && has(v[0], "\"reason\":\"no_rules\"") && info(v[1]), "start with a stored interval: no_rules only, then the info");
   run(m2, 600, 8.0f); v = since(); reps.clear(); for (auto &x : v) if (x.topic == T + "telemetry") reps.push_back(x); show(reps);
   expect(reps.size() == 2 && has(reps[0], "\"power_w\":null"), "first report after a restart: null averages");
   if (!reps.empty()) expect(std::stod(reps[0].payload.substr(reps[0].payload.find("energy_import_wh\":") + 18)) > before, "counters carry on from flash after a restart");
+  channel_tests();
   switch_tests();
   std::cout << (failures ? "FAILED: " : "All passed") << (failures ? std::to_string(failures) : "") << "\n";
   return failures != 0;

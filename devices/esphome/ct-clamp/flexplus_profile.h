@@ -1,13 +1,22 @@
-// The FLEX+ MQTT profile, version 1, for an ESPHome board with one to three CT clamps.
+// The FLEX+ MQTT profile, version 1, for an ESPHome board with CT clamps.
 //
 // The board is a meter. It reports energy counters and average power on a fixed clock, serves the
-// live view and answers every command. With a relay it is a meter with one switch, switch_id 0:
-// it carries out reduce and release within the rules FLEX+ sent, and releases on its own by the
-// fallback rules of spec/meters-and-switches.md. Without one it answers as "A device without a
-// switch" there says. The YAML feeds it clamp readings and passes it MQTT and relay events:
+// live view, says what it is in an info message and answers every command. With a relay it is a
+// meter with one switch, switch_id 0: it carries out reduce and release within the rules FLEX+
+// sent, and releases on its own by the fallback rules of spec/meters-and-switches.md. Without one
+// it answers as "A device without a switch" there says.
 //
-//   flexplus::meter.begin("<thing>", id(sntp_time));   on boot
-//   flexplus::meter.sample(<phase>, <amps>, <volts>);  on every clamp reading
+// It reports in one of two forms, chosen for the board in the YAML:
+//
+//   "phases"    one to three clamps on the phases of one connection: a total and L1 to L3.
+//   "channels"  each clamp on a circuit of its own: one channel per clamp, with the key and the
+//               name the YAML gives it, and no total. Up to MAX_CLAMPS clamps.
+//
+// The YAML feeds it clamp readings and passes it MQTT and relay events:
+//
+//   flexplus::meter.begin("<thing>", id(sntp_time), "<form>", "<settings>");   on boot
+//   flexplus::meter.set_channel(<clamp>, "<key>", "<name>");  on boot, per clamp, for channels
+//   flexplus::meter.sample(<clamp>, <amps>, <volts>);  on every clamp reading
 //   flexplus::meter.on_connect();                      on every MQTT (re)connect
 //   flexplus::meter.on_command(x);                     on every message on <thing>/ems/cmd
 //   flexplus::meter.tick();                            every second
@@ -45,7 +54,16 @@ namespace flexplus {
 
 static const char *const TAG = "flexplus";
 
+// What the info message says the board is, and which firmware it runs.
+static const char *const MODEL = "esp32-ct";
+static const char *const FIRMWARE_VERSION = "2.0.0";
+
 static const int PHASES = 3;
+// The clamps a board can have: the ESP32's ADC1 has eight inputs. In the phases form only the
+// first PHASES count.
+static const int MAX_CLAMPS = 8;
+static const size_t CHANNEL_KEY_MAX = 8;
+static const size_t CHANNEL_NAME_MAX = 32;
 // The reporting intervals the profile allows: whole numbers of at least 60 that divide 900.
 static const uint32_t ALLOWED_INTERVALS[] = {60, 75, 90, 100, 150, 180, 225, 300, 450, 900};
 // Two clamp readings further apart than this are not integrated: the board was busy or stalled.
@@ -74,6 +92,8 @@ static const RuleBounds RULES[RULE_COUNT] = {
     {"heartbeat_timeout_minutes", 2, 15}, {"switch_id", 0, 0},
 };
 
+// The counters of the phases form, as every board has kept them from the first firmware on. The
+// channels form keeps each channel's counter under its own key, and leaves this one as it is.
 struct StoredEnergy {
   double import_wh[PHASES];
 };
@@ -92,12 +112,19 @@ struct StoredDay {
 
 class Meter {
  public:
-  void begin(const std::string &thing, esphome::time::RealTimeClock *clock) {
+  // form: "channels", or anything else for phases. settings: a name for where the stored interval
+  // and rules come from, "local" for the test broker and "flexplus" for FLEX+. When the board held
+  // another name before, it forgets both: what a test left is not what FLEX+ registered, and
+  // without an interval the board asks FLEX+ for one by saying no_config.
+  void begin(const std::string &thing, esphome::time::RealTimeClock *clock, const std::string &form = "phases",
+             const std::string &settings = "") {
     this->thing_ = thing;
     this->clock_ = clock;
+    this->channels_ = form == "channels";
     this->topic_telemetry_ = thing + "/ems/telemetry";
     this->topic_state_ = thing + "/ems/state";
     this->topic_live_ = thing + "/ems/live";
+    this->topic_info_ = thing + "/ems/info";
 
     this->pref_interval_ =
         esphome::global_preferences->make_preference<uint32_t>(esphome::fnv1_hash("flexplus_interval"), true);
@@ -106,20 +133,48 @@ class Meter {
     this->pref_rules_ =
         esphome::global_preferences->make_preference<StoredRules>(esphome::fnv1_hash("flexplus_rules"), true);
     this->pref_day_ = esphome::global_preferences->make_preference<StoredDay>(esphome::fnv1_hash("flexplus_day"), true);
+    this->pref_settings_ =
+        esphome::global_preferences->make_preference<uint32_t>(esphome::fnv1_hash("flexplus_settings"), true);
+    this->pref_carried_ =
+        esphome::global_preferences->make_preference<uint8_t>(esphome::fnv1_hash("flexplus_carried"), true);
+
+    // A board that never stored a name keeps what it holds: it may be in use at FLEX+.
+    uint32_t tag = esphome::fnv1_hash(settings), held = 0;
+    bool forget = !settings.empty() && this->pref_settings_.load(&held) && held != tag;
+    if (!settings.empty() && (forget || !this->pref_settings_.load(&held))) {
+      this->pref_settings_.save(&tag);
+      esphome::global_preferences->sync();
+    }
+    if (forget) {
+      // Written over, or the next start would read them again.
+      uint32_t none = 0;
+      StoredRules no_rules{};
+      this->pref_interval_.save(&none);
+      this->pref_rules_.save(&no_rules);
+      esphome::global_preferences->sync();
+      ESP_LOGI(TAG, "Now set for %s: the stored interval and rules are forgotten", settings.c_str());
+    }
 
     uint32_t interval = 0;
-    if (this->pref_interval_.load(&interval) && interval_allowed(interval)) {
+    if (!forget && this->pref_interval_.load(&interval) && interval_allowed(interval)) {
       this->interval_ = interval;
     }
     StoredEnergy energy{};
     if (this->pref_energy_.load(&energy)) {
       for (int i = 0; i < PHASES; i++) {
-        if (std::isfinite(energy.import_wh[i]) && energy.import_wh[i] >= 0)
-          this->phases_[i].import_wh = energy.import_wh[i];
+        if (std::isfinite(energy.import_wh[i]) && energy.import_wh[i] >= 0) {
+          this->phase_wh_[i] = energy.import_wh[i];
+          this->phase_wh_held_[i] = true;
+        }
       }
     }
+    uint8_t carried = 0;
+    this->carried_ = this->pref_carried_.load(&carried) && carried == 1;
+    this->begun_ = true;
+    for (int i = 0; i < MAX_CLAMPS; i++)
+      this->restore(i);
     StoredRules rules{};
-    if (this->pref_rules_.load(&rules)) {
+    if (!forget && this->pref_rules_.load(&rules)) {
       this->rules_held_ = true;
       for (int i = 0; i < RULE_COUNT; i++)
         this->rules_held_ = this->rules_held_ && in_range(i, rules.value[i]);
@@ -134,8 +189,31 @@ class Meter {
       this->last_release_ = day.end;
     }
     this->start_pending_ = true;
-    ESP_LOGI(TAG, "Thing %s, reporting interval %s", thing.c_str(),
+    ESP_LOGI(TAG, "Thing %s, %s, reporting interval %s", thing.c_str(), this->channels_ ? "channels" : "phases",
              this->interval_ ? std::to_string(this->interval_).c_str() : "none yet");
+  }
+
+  // The circuit a clamp is on, for the channels form: its key in every message, and the name the
+  // info message gives it. The order of this and begin() does not matter. A key or a name FLEX+
+  // would refuse is refused here, and the clamp is then not reported. Without a key, as in the
+  // phases form, nothing happens.
+  void set_channel(int clamp, const std::string &key, const std::string &name) {
+    if (clamp < 1 || clamp > MAX_CLAMPS || key.empty())
+      return;
+    if (!channel_key_ok(key) || !channel_name_ok(name)) {
+      ESP_LOGE(TAG, "Clamp %d: channel key '%s' or name '%s' is not allowed, so it is not reported", clamp, key.c_str(),
+               name.c_str());
+      return;
+    }
+    for (const Clamp &other : this->clamps_) {
+      if (other.key == key) {
+        ESP_LOGE(TAG, "Clamp %d: channel key '%s' is taken by another clamp, so it is not reported", clamp, key.c_str());
+        return;
+      }
+    }
+    this->clamps_[clamp - 1].key = key;
+    this->clamps_[clamp - 1].name = name;
+    this->restore(clamp - 1);
   }
 
   // The relay, as a function that turns it on (true, reduced) or off. Without it the board is a
@@ -158,10 +236,10 @@ class Meter {
   }
 
   // One clamp reading: the RMS current in A, and the nominal voltage that turns it into W.
-  void sample(int phase, float amps, float volts) {
-    if (phase < 1 || phase > PHASES)
+  void sample(int clamp, float amps, float volts) {
+    if (clamp < 1 || clamp > MAX_CLAMPS)
       return;
-    Phase &p = this->phases_[phase - 1];
+    Clamp &p = this->clamps_[clamp - 1];
     uint32_t now = esphome::millis();
     if (std::isnan(amps)) {
       p.amps = NAN;
@@ -184,11 +262,11 @@ class Meter {
     p.last_sample_ms = now;
   }
 
-  // Power now on a phase, for a sensor on the board's own web page or log. NAN when unknown.
-  float power_now(int phase) const {
-    if (phase < 1 || phase > PHASES)
+  // Power now on a clamp, for a sensor on the board's own web page or log. NAN when unknown.
+  float power_now(int clamp) const {
+    if (clamp < 1 || clamp > MAX_CLAMPS)
       return NAN;
-    return this->phases_[phase - 1].watts;
+    return this->clamps_[clamp - 1].watts;
   }
 
   // ESPHome runs this just before its client takes messages, and drops what is published here. So
@@ -279,25 +357,26 @@ class Meter {
     uint32_t now_ms = esphome::millis();
     bool any = false;
     float total = 0;
-    for (const Phase &p : this->phases_) {
-      if (this->live_ok(p, now_ms)) {
+    for (int i = 0; i < MAX_CLAMPS; i++) {
+      if (this->reported(i) && this->live_ok(this->clamps_[i], now_ms)) {
         any = true;
-        total += p.watts;
+        total += this->clamps_[i].watts;
       }
     }
     if (!any)
-      return;  // A device that cannot read power_w skips the message.
+      return;  // A device that cannot read power_w, or any channel's power, skips the message.
     std::string payload = esphome::json::build_json([&](JsonObject root) {
       root["v"] = 1;
       root["ts"] = now;
-      root["power_w"] = round_to(total, 10);
-      for (int i = 0; i < PHASES; i++) {
-        const Phase &p = this->phases_[i];
-        if (!this->live_ok(p, now_ms))
+      if (!this->channels_)
+        root["power_w"] = round_to(total, 10);  // A message with channels carries no total.
+      for (int i = 0; i < MAX_CLAMPS; i++) {
+        const Clamp &p = this->clamps_[i];
+        if (!this->reported(i) || !this->live_ok(p, now_ms))
           continue;
-        std::string n = std::to_string(i + 1);
-        root["power_w_l" + n] = round_to(p.watts, 10);
-        root["current_a_l" + n] = round_to(p.amps, 100);
+        std::string suffix = this->suffix(i);
+        root["power_w" + suffix] = round_to(p.watts, 10);
+        root["current_a" + suffix] = round_to(p.amps, 100);
       }
     });
     this->publish(this->topic_live_, payload, 0, false);
@@ -310,21 +389,92 @@ class Meter {
       this->accrue(t);
       this->save_day(t);
     }
-    StoredEnergy energy{};
-    for (int i = 0; i < PHASES; i++)
-      energy.import_wh[i] = this->phases_[i].import_wh;
-    this->pref_energy_.save(&energy);
+    if (this->channels_) {
+      // Each channel's counter under its own key. The counters of the phases form stay as they are.
+      for (Clamp &p : this->clamps_) {
+        if (!p.key.empty())
+          p.pref.save(&p.import_wh);
+      }
+      if (!this->carried_) {
+        uint8_t carried = 1;
+        this->carried_ = this->pref_carried_.save(&carried);
+      }
+    } else {
+      StoredEnergy energy{};
+      for (int i = 0; i < PHASES; i++)
+        energy.import_wh[i] = this->clamps_[i].import_wh;
+      this->pref_energy_.save(&energy);
+    }
     esphome::global_preferences->sync();
   }
 
  private:
-  struct Phase {
+  struct Clamp {
     bool active{false};
     float amps{NAN};
     float watts{NAN};
     uint32_t last_sample_ms{0};
     double import_wh{0};
+    std::string key;   // channels form: the channel's key; empty without one
+    std::string name;  // channels form: what the info message calls the channel
+    esphome::ESPPreferenceObject pref;  // channels form: where its counter is kept
   };
+
+  // 1 to 8 lower-case letters and digits, starting with a letter, and never a phase's suffix.
+  static bool channel_key_ok(const std::string &key) {
+    if (key.empty() || key.size() > CHANNEL_KEY_MAX || key == "l1" || key == "l2" || key == "l3")
+      return false;
+    if (key[0] < 'a' || key[0] > 'z')
+      return false;
+    for (char c : key) {
+      if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')))
+        return false;
+    }
+    return true;
+  }
+
+  // 1 to 32 characters of UTF-8, none of them a control character.
+  static bool channel_name_ok(const std::string &name) {
+    size_t characters = 0;
+    for (size_t i = 0; i < name.size(); i++) {
+      uint8_t c = (uint8_t) name[i];
+      if (c < 0x20 || c == 0x7f)
+        return false;
+      if (c == 0xc2 && i + 1 < name.size() && (uint8_t) name[i + 1] >= 0x80 && (uint8_t) name[i + 1] <= 0x9f)
+        return false;  // U+0080 to U+009F
+      if ((c & 0xc0) != 0x80)
+        characters++;  // not a continuation byte
+    }
+    return characters >= 1 && characters <= CHANNEL_NAME_MAX;
+  }
+
+  // Whether the clamp is in the board's messages: a channel with a key, or one of the phases.
+  bool reported(int i) const { return this->channels_ ? !this->clamps_[i].key.empty() : i < PHASES; }
+  std::string suffix(int i) const {
+    return this->channels_ ? "_" + this->clamps_[i].key : "_l" + std::to_string(i + 1);
+  }
+
+  // The counter a clamp carries on from, once both begin() and, for a channel, set_channel() ran.
+  void restore(int i) {
+    if (!this->begun_)
+      return;
+    Clamp &p = this->clamps_[i];
+    if (!this->channels_) {
+      if (i < PHASES && this->phase_wh_held_[i])
+        p.import_wh = this->phase_wh_[i];
+      return;
+    }
+    if (p.key.empty())
+      return;
+    p.pref = esphome::global_preferences->make_preference<double>(esphome::fnv1_hash("flexplus_wh_" + p.key), true);
+    double wh = 0;
+    if (p.pref.load(&wh) && std::isfinite(wh) && wh >= 0) {
+      p.import_wh = wh;
+    } else if (!this->carried_ && i < PHASES && this->phase_wh_held_[i]) {
+      // The board's first start with channels: the clamp's counter carries on from its phase's.
+      p.import_wh = this->phase_wh_[i];
+    }
+  }
 
   static bool interval_allowed(uint32_t s) {
     for (uint32_t a : ALLOWED_INTERVALS) {
@@ -357,8 +507,12 @@ class Meter {
     return this->synced() && (!this->reduced_ || this->now() >= this->accrued_at_ - CLOCK_TOLERANCE_SECONDS);
   }
 
-  bool live_ok(const Phase &p, uint32_t now_ms) const {
+  bool live_ok(const Clamp &p, uint32_t now_ms) const {
     return p.active && !std::isnan(p.watts) && now_ms - p.last_sample_ms <= LIVE_MAX_AGE_MS;
+  }
+  // Whether a channel's counter is current: its clamp gave a reading, and not too long ago.
+  bool readable(const Clamp &p, uint32_t now_ms) const {
+    return p.active && !std::isnan(p.watts) && now_ms - p.last_sample_ms <= SAMPLE_GAP_MAX_MS;
   }
 
   void handle_config(JsonObject cmd, const std::string &id) {
@@ -378,6 +532,9 @@ class Meter {
     }
     ESP_LOGI(TAG, "Reporting interval %u s", (unsigned) this->interval_);
     this->publish_state("config", id);
+    // Right after the answer, also when the interval did not change: FLEX+ dropped whatever the
+    // board sent before it was registered, and registering sends a config.
+    this->publish_info();
   }
 
   bool has_rules() const { return this->set_relay_ && this->rules_held_; }
@@ -569,11 +726,65 @@ class Meter {
     // No state message for a valid watch: the live messages are the answer.
   }
 
+  // The channels form: each channel's own counters and average, and no total. A channel whose clamp
+  // gives no reading is left out, and with none to report no report is taken.
+  void report_channels(int64_t ts) {
+    uint32_t now_ms = esphome::millis();
+    bool in[MAX_CLAMPS];
+    bool any = false;
+    for (int i = 0; i < MAX_CLAMPS; i++) {
+      in[i] = this->reported(i) && this->readable(this->clamps_[i], now_ms);
+      any = any || in[i];
+    }
+    if (!any) {
+      // Every channel is left out of this one, so the next report has no averages.
+      ESP_LOGW(TAG, "No report for %lld: no channel could be read", (long long) ts);
+      for (bool &was : this->prev_phase_active_)
+        was = false;
+      return;
+    }
+    bool counts = this->have_prev_ && ts > this->prev_ts_;
+    double dts = (double) (ts - this->prev_ts_);
+
+    std::string payload = esphome::json::build_json([&](JsonObject root) {
+      root["v"] = 1;
+      root["ts"] = ts;
+      for (int i = 0; i < MAX_CLAMPS; i++) {
+        if (!in[i])
+          continue;
+        const Clamp &p = this->clamps_[i];
+        std::string suffix = this->suffix(i);
+        root["energy_import_wh" + suffix] = round_to(p.import_wh, 1000);
+        root["energy_export_wh" + suffix] = 0;
+        // Null as well when the previous report left the channel out.
+        if (counts && this->prev_phase_active_[i] && p.import_wh >= this->prev_phase_[i])
+          root["power_w" + suffix] = round_to((p.import_wh - this->prev_phase_[i]) * 3600.0 / dts, 10);
+        else
+          root["power_w" + suffix] = nullptr;
+      }
+    });
+
+    this->have_prev_ = true;
+    this->prev_ts_ = ts;
+    for (int i = 0; i < MAX_CLAMPS; i++) {
+      this->prev_phase_active_[i] = in[i];
+      if (in[i])
+        this->prev_phase_[i] = this->clamps_[i].import_wh;
+    }
+    if (!this->publish(this->topic_telemetry_, payload, 1, false))
+      ESP_LOGW(TAG, "Report for %lld not sent: not connected", (long long) ts);
+    this->save();
+  }
+
   void report(int64_t ts) {
     this->last_slot_ = ts;
+    if (this->channels_) {
+      this->report_channels(ts);
+      return;
+    }
     double total = 0;
-    for (const Phase &p : this->phases_)
-      total += p.import_wh;
+    for (int i = 0; i < PHASES; i++)
+      total += this->clamps_[i].import_wh;
 
     bool counts = this->have_prev_ && ts > this->prev_ts_;
     double dts = (double) (ts - this->prev_ts_);
@@ -588,7 +799,7 @@ class Meter {
       else
         root["power_w"] = nullptr;
       for (int i = 0; i < PHASES; i++) {
-        const Phase &p = this->phases_[i];
+        const Clamp &p = this->clamps_[i];
         if (!p.active)
           continue;
         std::string n = std::to_string(i + 1);
@@ -606,8 +817,8 @@ class Meter {
     this->prev_ts_ = ts;
     this->prev_total_ = total;
     for (int i = 0; i < PHASES; i++) {
-      this->prev_phase_[i] = this->phases_[i].import_wh;
-      this->prev_phase_active_[i] = this->phases_[i].active;
+      this->prev_phase_[i] = this->clamps_[i].import_wh;
+      this->prev_phase_active_[i] = this->clamps_[i].active;
     }
     if (!this->publish(this->topic_telemetry_, payload, 1, false))
       ESP_LOGW(TAG, "Report for %lld not sent: not connected", (long long) ts);
@@ -631,7 +842,31 @@ class Meter {
       ESP_LOGI(TAG, "Reconnected, republishing the last state");
       sent = this->publish(this->topic_state_, this->last_state_, 1, true);
     }
+    // The info follows the start states, and the state a reconnect republishes.
+    sent = this->publish_info() && sent;
     this->greeting_due_ = !sent;
+  }
+
+  // What the board is and, with channels, what each one measures. Never retained.
+  bool publish_info() {
+    bool synced = this->synced();
+    int64_t ts = synced ? this->now() : 0;
+    std::string payload = esphome::json::build_json([&](JsonObject root) {
+      root["v"] = 1;
+      if (synced)
+        root["ts"] = ts;
+      else
+        root["ts"] = nullptr;
+      root["model"] = MODEL;
+      root["fw"] = FIRMWARE_VERSION;
+      if (!this->channels_)
+        return;
+      for (const Clamp &p : this->clamps_) {
+        if (!p.key.empty())
+          root["name_" + p.key] = p.name;
+      }
+    });
+    return this->publish(this->topic_info_, payload, 1, false);
   }
 
   bool publish_state(const char *reason, const std::string &id = "", const char *field = nullptr) {
@@ -668,21 +903,28 @@ class Meter {
   }
 
   std::string thing_;
-  std::string topic_telemetry_, topic_state_, topic_live_;
+  std::string topic_telemetry_, topic_state_, topic_live_, topic_info_;
   esphome::time::RealTimeClock *clock_{nullptr};
   esphome::ESPPreferenceObject pref_interval_;
   esphome::ESPPreferenceObject pref_energy_;
   esphome::ESPPreferenceObject pref_rules_;
   esphome::ESPPreferenceObject pref_day_;
+  esphome::ESPPreferenceObject pref_settings_;
+  esphome::ESPPreferenceObject pref_carried_;
 
-  Phase phases_[PHASES];
+  bool channels_{false};  // the form: channels, or phases
+  bool begun_{false};
+  bool carried_{false};  // the channels took over the phases' counters once already
+  double phase_wh_[PHASES]{};  // the counters of the phases form, as read from flash
+  bool phase_wh_held_[PHASES]{};
+  Clamp clamps_[MAX_CLAMPS];
   uint32_t interval_{0};  // 0: none held
   int64_t last_slot_{-1};
   bool have_prev_{false};
   int64_t prev_ts_{0};
   double prev_total_{0};
-  double prev_phase_[PHASES]{};
-  bool prev_phase_active_[PHASES]{};
+  double prev_phase_[MAX_CLAMPS]{};  // per phase, or per channel
+  bool prev_phase_active_[MAX_CLAMPS]{};
   int64_t watch_end_{0};
   bool start_pending_{false};
   bool greeting_due_{false};

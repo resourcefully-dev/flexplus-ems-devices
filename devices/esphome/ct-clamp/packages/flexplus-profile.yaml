@@ -1,13 +1,14 @@
 # The FLEX+ MQTT profile, version 1, as a meter. The logic is in flexplus_profile.h; this package
 # wires it to the clock, the MQTT client and the schedule, and switch.yaml adds a relay.
-# It expects the substitution thing_name, and one of the connect-*.yaml packages for the broker.
+# It expects the substitutions thing_name and report_form ("phases" or "channels"), and one of the
+# connect-*.yaml packages for the broker.
 
 esphome:
   includes:
     - flexplus_profile.h
   on_boot:
     then:
-      - lambda: 'flexplus::meter.begin("${thing_name}", id(sntp_time));'
+      - lambda: 'flexplus::meter.begin("${thing_name}", id(sntp_time), "${report_form}", "${flexplus_settings}");'
   on_shutdown:
     then:
       - lambda: "flexplus::meter.save();"

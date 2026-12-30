@@ -1,4 +1,4 @@
-# An ESP32 with one to three CT clamps, reporting to FLEX+ as a meter, with or without one relay
+# An ESP32 with CT clamps, reporting to FLEX+ as a meter, with or without one relay
 # that FLEX+ may switch.
 # The manual is README.md in this folder. The lines to change are marked "EDIT", and the ones
 # you can do without "OPTIONAL": put a # in front of such a line to leave it out.
@@ -13,6 +13,10 @@ substitutions:
   # EDIT: the nominal voltage of the circuits the clamps are on. A clamp measures current only;
   # power is that current times this voltage.
   mains_voltage: "230"
+  # EDIT: what the clamps are on. "phases": the one to three phases of one connection; FLEX+ shows
+  # a total and L1 to L3. "channels": a circuit of its own per clamp; FLEX+ shows each as a
+  # channel with its own name, and each can be linked to another asset.
+  report_form: phases
 
 packages:
   # The board, its Wi-Fi network and its hotspot.
@@ -32,26 +36,41 @@ packages:
   # OPTIONAL: new firmware over Wi-Fi. It needs ota_password.
   ota: !include packages/ota.yaml
 
-  # EDIT: one entry per clamp, at most three. FLEX+ shows clamp "phase: 1" as L1, "phase: 2" as
-  # L2 and "phase: 3" as L3, and their sum as the total. adc_pin is the ESP32 pin the clamp's
-  # circuit is on; use the ADC1 pins (GPIO32 to GPIO39), since ADC2 does not work with Wi-Fi on.
+  # EDIT: one entry per clamp. adc_pin is the ESP32 pin the clamp's circuit is on; use the ADC1
+  # pins (GPIO32 to GPIO39), since ADC2 does not work with Wi-Fi on.
+  #
+  # With report_form "phases": at most three clamps. FLEX+ shows clamp "1" as L1, "2" as L2 and
+  # "3" as L3, and their sum as the total.
+  #
+  # With report_form "channels": up to six clamps, one per free ADC1 pin, each with the two lines
+  # marked CHANNELS. key is the channel's key in every message: 1 to 8 lower-case letters and
+  # digits, starting with a letter, never l1, l2 or l3. A key belongs to one circuit for as long
+  # as the board lives: when you move a clamp to another circuit, give it a key this board never
+  # used. name is what FLEX+ calls the channel, 1 to 32 characters; changing it is a rename.
+  #
   # OPTIONAL: a line such as   circuit: "Kitchen"   under vars names the clamp in the board's log
-  # and in Home Assistant, where it is otherwise called L1, L2 or L3 too.
+  # and in Home Assistant, where it is otherwise called L1, L2 and so on.
   clamp_1: !include
     file: packages/ct-clamp.yaml
     vars:
-      phase: "1"
+      clamp: "1"
       adc_pin: GPIO39
+      # key: c1              # CHANNELS
+      # name: "Heat pump"    # CHANNELS
   # clamp_2: !include
   #   file: packages/ct-clamp.yaml
   #   vars:
-  #     phase: "2"
+  #     clamp: "2"
   #     adc_pin: GPIO34
+  #     # key: c2              # CHANNELS
+  #     # name: "Car charger"  # CHANNELS
   # clamp_3: !include
   #   file: packages/ct-clamp.yaml
   #   vars:
-  #     phase: "3"
+  #     clamp: "3"
   #     adc_pin: GPIO35
+  #     # key: c3              # CHANNELS
+  #     # name: "Workshop"     # CHANNELS
 
   # OPTIONAL: a relay that FLEX+ may switch. The relay on takes the load off. relay_pin is the pin
   # its input is on; GPIO16 to GPIO19, 21 to 23, 25 to 27, 32 and 33 are safe, if no clamp uses
