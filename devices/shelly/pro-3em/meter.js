@@ -508,7 +508,8 @@ function onCommand(_topic, message) {
 	}
 }
 
-// The backstop's own switch-off at until or the maximum duration lands here before check().
+// The backstop's own switching at until or the maximum duration (off, but on for kind 2) lands
+// here before check().
 function onStatus(event) {
 	try {
 		let mine = reduced && event.component === "switch:" + rules.switch_id;
@@ -595,30 +596,32 @@ function onDay(result, code) {
 	}
 }
 
-// A component the device lacks answers null; a firmware that throws instead means the same.
-function has(type, id) {
+// A component the device lacks answers null; a firmware that throws instead means the same. Only
+// detect() calls this, while prefix is null, so failed() prints and publishes nothing.
+function status(type, id) {
 	try {
 		return Shelly.getComponentStatus(type, id);
-	} catch (_e) {
+	} catch (e) {
+		failed(type, e);
 		return null;
 	}
 }
 
 // Sets kind and n; false when the device meters nothing this script reads.
 function detect() {
-	if (has("em", 0)) {
+	if (status("em", 0)) {
 		return true;
 	}
 	kind = 1;
-	while (n < 16 && has("em1data", n)) {
+	while (n < 16 && status("em1data", n)) {
 		n++;
 	}
 	if (n < 1) {
 		kind = 2;
-		let s = has("switch", 0) || {};
+		let s = status("switch", 0) || {};
 		while (n < 16 && s.aenergy) {
 			n++;
-			s = has("switch", n) || {};
+			s = status("switch", n) || {};
 		}
 	}
 	return n > 0;

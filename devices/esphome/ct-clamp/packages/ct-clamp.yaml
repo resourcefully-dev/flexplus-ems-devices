@@ -1,23 +1,38 @@
 # One CT clamp (an SCT-013 or alike, on a burden resistor and a mid-point bias, into an ADC pin).
-# Include it once per clamp with the vars phase ("1", "2" or "3") and adc_pin, as in
-# flexplus-ct.yaml. The var circuit is optional: the name of what the clamp measures, for the
-# board's log and Home Assistant only. It expects the substitution mains_voltage.
+# Include it once per clamp with the vars clamp ("1", "2", and so on) and adc_pin, as in
+# flexplus-ct.yaml. It expects the substitution mains_voltage.
+#
+# With report_form "channels" the clamp is a channel, and needs two more vars: key, the channel's
+# key in every message (1 to 8 lower-case letters and digits, starting with a letter, never l1,
+# l2 or l3, and never used for another circuit on this board), and name, what FLEX+ calls the
+# channel (1 to 32 characters; write a " as \" and a \ as \\).
+#
+# The var circuit is optional: the name of what the clamp measures, for the board's log and
+# Home Assistant only.
 
 defaults:
-  circuit: "L${phase}"
+  circuit: "L${clamp}"
+  key: ""
+  name: ""
+
+esphome:
+  on_boot:
+    then:
+      # Does nothing without a key.
+      - lambda: 'flexplus::meter.set_channel(${clamp}, "${key}", "${name}");'
 
 sensor:
   # The raw ADC. ct_clamp samples it itself, so it needs no schedule of its own.
   - platform: adc
     pin: ${adc_pin}
-    id: adc_ct_${phase}
+    id: adc_ct_${clamp}
     attenuation: 12db
     update_interval: never
 
   # The RMS current through the clamp, every 2 seconds: as often as the live view shows it.
   - platform: ct_clamp
-    sensor: adc_ct_${phase}
-    id: current_${phase}
+    sensor: adc_ct_${clamp}
+    id: current_${clamp}
     name: "${circuit} current"
     unit_of_measurement: A
     device_class: current
@@ -39,7 +54,7 @@ sensor:
       - lambda: "return x < 0.1f ? 0.0f : x;"
     on_value:
       then:
-        - lambda: "flexplus::meter.sample(${phase}, x, ${mains_voltage});"
+        - lambda: "flexplus::meter.sample(${clamp}, x, ${mains_voltage});"
 
   # The power FLEX+ gets for this clamp, for the board's own log. It is not sent anywhere else.
   - platform: template
@@ -49,4 +64,4 @@ sensor:
     state_class: measurement
     accuracy_decimals: 0
     update_interval: 10s
-    lambda: "return flexplus::meter.power_now(${phase});"
+    lambda: "return flexplus::meter.power_now(${clamp});"

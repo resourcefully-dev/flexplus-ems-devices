@@ -1,0 +1,14 @@
+# FLEX+'s broker: MQTT over TLS on port 8883 with the device's own certificate (mutual TLS).
+# The values come from the bundle FLEX+ issued; bundle-to-secrets.py writes them into
+# secrets.yaml. See "Connect to FLEX+" in README.md.
+
+mqtt:
+  broker: !secret flexplus_endpoint
+  port: 8883
+  # Amazon Root CA 1, which signs the broker's certificate.
+  certificate_authority: !secret flexplus_root_ca
+  # The device's certificate and private key.
+  client_certificate: !secret flexplus_certificate
+  client_certificate_key: !secret flexplus_private_key
+  # The broker's certificate names the endpoint; keep the check.
+  skip_cert_cn_check: false

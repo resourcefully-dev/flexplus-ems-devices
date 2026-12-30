@@ -76,7 +76,7 @@ class Board:
     def __init__(self):
         self.listeners, self.lock, self.generation = [], threading.Lock(), 0
         self.on, self.interval, self.rules, self.until, self.last_end, self.wh = False, 0, None, 0, 0, 12.346
-        self.relay, self.names = False, None
+        self.relay, self.channels, self.model = False, None, None
         self.device_id = BOARD["device_id"]
         self.clamps = 1
 
@@ -97,25 +97,32 @@ class Board:
     def start(self, folder):
         """Flashed: read what the firmware would hold, and say hello."""
         text = (Path(folder) / "flexplus-ct.yaml").read_text(encoding="utf-8")
+        channels = None
+        if "report_form: channels" in text:
+            # The names as the firmware gets them: out of YAML, then out of the C++ string they are written as.
+            unescape = lambda name: re.sub(r'\\(050|.)', lambda match: "(" if match.group(1) == "050" else match.group(1), name)
+            channels = list(zip((json.loads(key) for key in re.findall(r"^      key: (.+)$", text, re.MULTILINE)),
+                                (unescape(json.loads(name)) for name in re.findall(r"^      name: (.+)$", text, re.MULTILINE))))
         self.begin(re.search(r'thing_name: "(.+?)"', text).group(1), text.count("packages/ct-clamp.yaml"),
-                   "packages/switch.yaml" in text)
+                   "packages/switch.yaml" in text, channels, ("esp32-ct", "2.0.0"))
 
-    def begin(self, device_id, clamps, relay, names=None):
+    def begin(self, device_id, clamps, relay, channels=None, model=None):
         """Connected to the broker under this id, with so many phases and with or without a switch.
-        With names it is a device with channels, one per name, which it tells in an info message."""
-        self.device_id, self.clamps, self.relay, self.names = device_id, clamps, relay, names
+        With channels, a key and a name each, it is a device with channels. With a model, its name
+        and its firmware, it says what it is in an info message, which also names the channels."""
+        self.device_id, self.clamps, self.relay, self.channels, self.model = device_id, clamps, relay, channels, model
         self.on, self.until, self.interval, self.generation = True, 0, 0, self.generation + 1
         self.state("boot" if self.rules and self.relay else "no_rules")
         self.state("no_config")
         self.info()
 
     def info(self):
-        if self.names:
-            self.publish("info", {"v": 1, "ts": int(time.time()), "model": "Plus2PM", "fw": "1.7.1",
-                                  **{f"name_c{n}": name for n, name in enumerate(self.names, 1)}})
+        if self.model:
+            self.publish("info", {"v": 1, "ts": int(time.time()), "model": self.model[0], "fw": self.model[1],
+                                  **{f"name_{key}": name for key, name in self.channels or ()}})
 
     def suffix(self, n):
-        return f"_c{n}" if self.names else f"_l{n}"
+        return f"_{self.channels[n - 1][0]}" if self.channels else f"_l{n}"
 
     def later(self, seconds, action):
         generation = self.generation
@@ -134,7 +141,7 @@ class Board:
         phases = self.power()
         self.wh += sum(phases) / 60
         message = {"v": 1, "ts": ts}
-        if not self.names:
+        if not self.channels:
             message.update({"energy_import_wh": round(self.wh, 3), "energy_export_wh": 0, "power_w": None if first else sum(phases)})
         for n, watts in enumerate(phases, 1):
             message.update({f"energy_import_wh{self.suffix(n)}": round(self.wh / len(phases), 3), f"energy_export_wh{self.suffix(n)}": 0,
@@ -144,7 +151,7 @@ class Board:
 
     def live(self, left):
         phases = self.power()
-        message = {"v": 1, "ts": int(time.time()), **({} if self.names else {"power_w": sum(phases)})}
+        message = {"v": 1, "ts": int(time.time()), **({} if self.channels else {"power_w": sum(phases)})}
         for n, watts in enumerate(phases, 1):
             message.update({f"power_w{self.suffix(n)}": watts, f"current_a{self.suffix(n)}": round(watts / 230, 2)})
         self.publish("live", message, qos=0)
@@ -231,8 +238,8 @@ class FakeShelly:
         local = str(self.mqtt.get("server", "")).endswith(":1883")
         self.board.on = False
         if self.running and local:
-            names = [switch["name"] or f"switch {n}" for n, switch in enumerate(self.switch)]
-            self.board.later(MINUTE / 2, lambda: self.board.begin(SHELLY["id"], len(self.switch), True, names))
+            channels = [(f"c{n + 1}", switch["name"] or f"switch {n}") for n, switch in enumerate(self.switch)]
+            self.board.later(MINUTE / 2, lambda: self.board.begin(SHELLY["id"], len(self.switch), True, channels, ("Plus2PM", "1.7.1")))
 
     def call(self, host, password, method, params):
         with self.lock:
@@ -412,8 +419,11 @@ def demo_bundle(device_id, csr=None, kind="good"):
             request.write_text(csr)
         openssl("x509", "-req", "-in", request, "-CA", ca, "-CAkey", ca_key, "-set_serial", "1", "-days", "2",
                 "-out", certificate)
-        thing = {"thing_name": "esp32-ct-another" if kind == "name" else device_id, "environment": "demo",
-                 "endpoint": "demo-ats.iot.eu-central-1.amazonaws.com", "certificate_id": "demo"}
+        name = "esp32-ct-another" if kind == "name" else device_id
+        thing = {"thing_name": name, "environment": "demo",
+                 "endpoint": "demo-ats.iot.eu-central-1.amazonaws.com", "certificate_id": "demo",
+                 "topics": {"telemetry": f"{name}/ems/telemetry", "state": f"{name}/ems/state",
+                            "command": f"{name}/ems/cmd", "info": f"{name}/ems/info"}}
         files = {"certificate.pem": certificate.read_bytes(), "AmazonRootCA1.pem": ca.read_bytes(),
                  "thing.json": json.dumps(thing).encode()}
         if generated and (csr is None or kind == "flexplus"):

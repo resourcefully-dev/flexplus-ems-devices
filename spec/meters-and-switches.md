@@ -1,6 +1,6 @@
 # Meters and switches
 
-> Part of [the FLEX+ MQTT profile, version 1](README.md). This chapter is a meter's, with or without one on/off switch: the relay rules and their ceilings, the commands `rules`, `reduce` and `release`, the fallback, a lost clock, what the device stores, a meter without a switch, and a worked example. It builds on [Common rules](common-rules.md).
+> Part of [the FLEX+ MQTT profile, version 1](README.md). This chapter is a meter's, with or without one on/off switch: the relay rules and their ceilings, the commands `rules`, `reduce` and `release`, the fallback, a lost clock, what the device stores, a meter without a switch, and worked examples, one of them a meter with channels. It builds on [Common rules](common-rules.md).
 
 ## Relay rules and ceilings
 
@@ -104,6 +104,7 @@ starts), and publish a state with the reason named and no `id`.
 6. **Start.** Every start of the device, a power cut and a firmware restart included, leaves the
    switch released. Then the device publishes `boot` if it holds valid rules, `no_rules` if
    not, and `no_config` as well if it holds no valid interval. All have `"reduced": false`.
+   Its info message, if it sends one, follows them.
 7. **Switched off locally.** While reduced, when the switch goes to released by anything other
    than this profile, the device ends the reduction and publishes `switch_off`.
 8. **How often.** While reduced, the device checks rules 1 to 4 at least every 5 seconds, and
@@ -181,7 +182,9 @@ clock would have nothing left to end it, so every device releases.
 This section is a meter's. [A storage device at start](storage-devices.md#a-storage-device-at-start) is a storage
 device's.
 
-A device stores these so they survive a restart. Nothing else needs storing.
+A device stores these so they survive a restart. Nothing else needs storing, except by a
+device that counts energy itself: it keeps its counters, and a meter with channels keeps each
+channel's under the channel's key ([Channel keys](common-rules.md#channel-keys)).
 
 | What it stores | When it writes it |
 |---|---|
@@ -207,10 +210,13 @@ At start the device:
 4. reads its stored daily count and end of the last reduction. A reduction that was in progress
    when the device stopped counts as ended at the last write, for `min_gap_minutes` and the
    daily cap. A count stored for an earlier UTC day counts as zero. The device publishes
-   nothing about them; its start messages are only those steps 2 and 3 name.
+   nothing about them; its start state messages are only those steps 2 and 3 name;
+5. publishes its info message, if it sends one, after those state messages
+   ([The info message](common-rules.md#the-info-message)). A meter with channels always sends
+   one.
 
 A device fresh from the vendor holds none of these, so its first messages are `no_rules` and
-`no_config`, its daily count is zero, and no earlier reduction holds back its first reduce. When FLEX+ registers it, FLEX+ sends a `config`. A device that is never linked as
+`no_config`, its daily count is zero, and no earlier reduction holds back its first reduce. When FLEX+ registers it, FLEX+ sends a `config`, and the device's info follows its answer; FLEX+ dropped the info it sent at start, before it was registered. A device that is never linked as
 an actuator never gets rules and answers every `reduce` and `release` with `no_rules`, which is
 right for a meter nobody steers.
 
@@ -234,26 +240,31 @@ mistake:
 
 Its state is always `"reduced": false`, and its only unprompted state messages are `no_rules`
 at start, `no_config` at start when it holds no interval, and `device_error` if it sends error
-reports.
+reports. Its info message is no state message and is sent as for any device.
 
 ## Worked example
 
 A meter with one switch, thing name `acme-em-0042`, reporting every 300 seconds. All times are
-on 2026-12-07, UTC. Messages from the device are on `acme-em-0042/ems/telemetry` or
-`acme-em-0042/ems/state`; commands from FLEX+ are on `acme-em-0042/ems/cmd`.
+on 2026-12-07, UTC. Messages from the device are on `acme-em-0042/ems/telemetry`,
+`acme-em-0042/ems/state` or, for the info message, `acme-em-0042/ems/info`; commands from FLEX+
+are on `acme-em-0042/ems/cmd`.
 
-**08:57:42, the device starts fresh.** It holds no rules and no interval.
+**08:57:42, the device starts fresh.** It holds no rules and no interval. Its info follows the
+two state messages. Nobody has registered the device yet, so FLEX+ drops all three.
 
 ```json
 {"v":1,"reduced":false,"reason":"no_rules","ts":1796633862}
 {"v":1,"reduced":false,"reason":"no_config","ts":1796633862}
+{"v":1,"ts":1796633862,"model":"acme-em","fw":"1.4.2"}
 ```
 
-**08:58:30, FLEX+ registers it** and sends the interval. The device stores it and answers.
+**08:58:30, a person registers it in FLEX+,** which sends the interval. The device stores it,
+answers, and sends its info again: this is the one FLEX+ keeps.
 
 ```json
 {"type":"config","id":"6f1c2a4e-8b3d-4c5f-9e7a-0d1b2c3d4e5f","report_interval_seconds":300}
 {"v":1,"reduced":false,"reason":"config","ts":1796633910,"id":"6f1c2a4e-8b3d-4c5f-9e7a-0d1b2c3d4e5f"}
+{"v":1,"ts":1796633910,"model":"acme-em","fw":"1.4.2"}
 ```
 
 **09:00:00, the first report.** No previous report, so `power_w` is null.
@@ -350,4 +361,84 @@ A three-phase meter adds the phase keys. Here phase 1 exports 100 Wh while phase
  "energy_import_wh_l1":400000.0,"energy_export_wh_l1":15100.0,"power_w_l1":-1200.0,
  "energy_import_wh_l2":500090.0,"energy_export_wh_l2":2500.0,"power_w_l2":1080.0,
  "energy_import_wh_l3":600040.0,"energy_export_wh_l3":2510.5,"power_w_l3":480.0}
+```
+
+## Worked example: a meter with channels
+
+A board with three current clamps and no switch, thing name `acme-ct-0003`, reporting every 300
+seconds. Its clamps measure three separate circuits, so it reports channels: `c1` is the heat
+pump, `c2` the car charger and `c3` the workshop. All times are on 2026-12-07, UTC.
+
+**10:02:10, the board starts.** It holds an interval from an earlier `config` and no rules. Its
+info, on `acme-ct-0003/ems/info`, follows the start state and declares the three channels.
+
+```json
+{"v":1,"reduced":false,"reason":"no_rules","ts":1796637730}
+{"v":1,"ts":1796637730,"model":"acme-ct","fw":"2.0.0","name_c1":"Heat pump","name_c2":"Car charger","name_c3":"Workshop"}
+```
+
+**10:05:00, the first report.** No previous report, so every average is null. There are no
+totals: the board does not know whether one circuit lies inside another.
+
+```json
+{"v":1,"ts":1796637900,
+ "energy_import_wh_c1":812300.0,"energy_export_wh_c1":0,"power_w_c1":null,
+ "energy_import_wh_c2":95410.0,"energy_export_wh_c2":0,"power_w_c2":null,
+ "energy_import_wh_c3":20655.5,"energy_export_wh_c3":0,"power_w_c3":null}
+```
+
+**10:10:00.** The heat pump took 150 Wh in 300 seconds, which is 1800 W; the car charger 600 Wh,
+7200 W; the workshop 10 Wh, 120 W.
+
+```json
+{"v":1,"ts":1796638200,
+ "energy_import_wh_c1":812450.0,"energy_export_wh_c1":0,"power_w_c1":1800.0,
+ "energy_import_wh_c2":96010.0,"energy_export_wh_c2":0,"power_w_c2":7200.0,
+ "energy_import_wh_c3":20665.5,"energy_export_wh_c3":0,"power_w_c3":120.0}
+```
+
+**10:15:00, the board cannot read clamp 3.** It leaves `c3` out and reports the other two.
+FLEX+ accepts the report.
+
+```json
+{"v":1,"ts":1796638500,
+ "energy_import_wh_c1":812600.0,"energy_export_wh_c1":0,"power_w_c1":1800.0,
+ "energy_import_wh_c2":96610.0,"energy_export_wh_c2":0,"power_w_c2":7200.0}
+```
+
+**10:20:00, clamp 3 reads again.** Its counter still holds the energy of the interval it
+missed. Its average is null, because the previous report left the channel out, and counts again
+from the next report.
+
+```json
+{"v":1,"ts":1796638800,
+ "energy_import_wh_c1":812750.0,"energy_export_wh_c1":0,"power_w_c1":1800.0,
+ "energy_import_wh_c2":97210.0,"energy_export_wh_c2":0,"power_w_c2":7200.0,
+ "energy_import_wh_c3":20685.5,"energy_export_wh_c3":0,"power_w_c3":null}
+```
+
+**10:21:00, the owner opens the board's live readings.** FLEX+ sends one watch for the whole
+board, and the board publishes the channel form on `acme-ct-0003/ems/live`.
+
+```json
+{"type":"watch","seconds":60,"id":"live-4c1e7a90-5b2d-4f3a-8e6c-0a9b8c7d6e5f"}
+{"v":1,"ts":1796638862,"power_w_c1":1795.4,"power_w_c2":7204.0,"power_w_c3":118.2}
+```
+
+**10:30:00, the owner changes the interval to 60 seconds.** The board answers and sends its info
+right after the answer, as after every `config` it carries out.
+
+```json
+{"type":"config","id":"3a5c7e91-2b4d-4f6a-8c0e-1d2f3a4b5c6d","report_interval_seconds":60}
+{"v":1,"reduced":false,"reason":"config","ts":1796639400,"id":"3a5c7e91-2b4d-4f6a-8c0e-1d2f3a4b5c6d"}
+{"v":1,"ts":1796639400,"model":"acme-ct","fw":"2.0.0","name_c1":"Heat pump","name_c2":"Car charger","name_c3":"Workshop"}
+```
+
+**Later, the installer moves clamp 3 from the workshop to a boiler.** The key `c3` stays the
+workshop's for the life of the board, so the boiler gets a key the board has never used, `c4`.
+The board sends a new info without `c3` and reports `c1`, `c2` and `c4` from then on. In FLEX+
+the workshop's readings stay under `c3`, and the boiler's channel starts empty.
+
+```json
+{"v":1,"ts":1796725800,"model":"acme-ct","fw":"2.0.0","name_c1":"Heat pump","name_c2":"Car charger","name_c4":"Boiler"}
 ```

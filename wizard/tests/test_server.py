@@ -8,7 +8,7 @@ import threading
 import time
 import unittest
 
-from common import API_KEY
+from common import API_KEY, OLD_PACKAGES
 import demo
 from jobs import HIDDEN
 from server import App, make_server
@@ -192,6 +192,78 @@ class Walk(Served):
         remembered = (folder / "wizard.json").read_text()
         self.assertNotIn(json.dumps(PASSWORD, ensure_ascii=False)[1:-1], remembered)
         self.assertNotIn(API_KEY, remembered)
+
+    def test_whole_way_with_channels(self):
+        device = self.create()
+        clamps = [{"pin": pin, "name": name} for pin, name in ((39, "Heat pump"), (34, "Car charger"), (35, "Workshop"), (32, 'Boiler "2" (id)'))]
+        status, answer = self.page.post(f"{device}/electrical", {"form": "channels", "voltage": 230, "clamps": clamps, "relay": {"on": False}})
+        self.assertEqual(status, 200, answer)
+        self.assertEqual([channel["key"] for channel in answer["channels"]], ["c1", "c2", "c3", "c4"], "more than three clamps, each a channel")
+        self.page.post(f"{device}/network", {"wifi_ssid": "home", "wifi_password": PASSWORD, "hotspot_same": True})
+        self.job(self.page.post(f"{device}/config")[1]["job"])
+        self.page.post(f"{device}/broker-start", {"address": "192.0.2.7"})
+        self.assertEqual(self.job(self.page.post(f"{device}/flash")[1]["job"])["state"], "ok")
+        test = lambda: self.page.get(f"{device}/messages?since=0")[1]["test"]  # noqa: E731
+        self.wait(lambda: test()["heard"])
+        self.assertEqual(test()["info"], {"wanted": True, "heard": True, "after_interval": False})
+        self.ask(device, "interval")
+        self.wait(lambda: test()["info"]["after_interval"])
+        self.wait(lambda: test()["reports"] >= 2)
+        self.ask(device, "live")
+        self.wait(lambda: test()["passed"])
+        messages = self.page.get(f"{device}/messages?since=0")[1]["messages"]
+        self.assertEqual(test()["problems"], 0, [message for message in messages if message["problems"]])
+        infos = [json.loads(message["payload"]) for message in messages if message["topic"].endswith("/ems/info")]
+        self.assertEqual(infos[-1]["name_c4"], 'Boiler "2" (id)', "the name reaches the board as it was typed")
+        self.assertIn("power_w_c4", test()["live"])
+        self.assertNotIn("power_w", test()["live"])
+
+        # A rename keeps the key; another circuit gets a new one, and the old one is never used again.
+        clamps = [{**clamp, "key": f"c{n}"} for n, clamp in enumerate(clamps, 1)]
+        clamps[0]["name"] = "Heat pump, new"
+        clamps[1].update(name="Sauna", moved=True)
+        answer = self.page.post(f"{device}/electrical", {"form": "channels", "voltage": 230, "clamps": clamps[:3], "relay": {"on": False}})[1]
+        self.assertEqual([(channel["key"], channel["name"]) for channel in answer["channels"]],
+                         [("c1", "Heat pump, new"), ("c5", "Sauna"), ("c3", "Workshop")])
+        self.assertEqual(answer["retired"], ["c2", "c4"])
+        self.assertNotIn("local", answer["done"], "the board has to be flashed and tested again")
+
+    def test_a_new_identity_for_the_same_device(self):
+        device = self.create()
+        self.configure(device, relay=False)
+        self.page.post(f"{device}/key")
+        good = lambda: self.page.post(f"{device}/bundle", self.page.post(f"{device}/demo-bundle", {"kind": "good"})[1])  # noqa: E731
+        self.assertEqual(good()[0], 200)
+        self.assertEqual(self.job(self.page.post(f"{device}/connect")[1]["job"])["state"], "ok")
+        folder = self.app.workspace.folder(self.page.get(device)[1]["id"])
+        first = (folder / "bundle" / "certificate.pem").read_bytes()
+        self.assertIn("flexplus_settings: flexplus", (folder / "packages" / "connect-flexplus.yaml").read_text(),
+                      "the board forgets the test's interval and rules when it comes to FLEX+")
+        # Revoked in FLEX+ and issued again: the new bundle is for the same device id, and is taken.
+        status, answer = good()
+        self.assertEqual((status, answer["identity"]["thing_name"]), (200, answer["id"]))
+        self.assertNotEqual((folder / "bundle" / "certificate.pem").read_bytes(), first)
+        self.assertNotIn("connected", answer["done"], "the board still holds the old certificate")
+        self.assertEqual(self.job(self.page.post(f"{device}/connect")[1]["job"])["state"], "ok")
+        self.assertTrue(self.page.get(device)[1]["done"]["connected"])
+
+    def test_a_folder_from_before_channels_is_brought_up_to_date(self):
+        device = self.create()
+        self.configure(device)
+        folder = self.app.workspace.folder(self.page.get(device)[1]["id"])
+        for file in OLD_PACKAGES.glob("*.yaml"):
+            shutil.copy(file, folder / "packages" / file.name)
+        clamp = folder / "packages" / "ct-clamp.yaml"
+        clamp.write_text(clamp.read_text().replace("0.290 -> 8.35", "0.301 -> 9.99"))
+        saved = json.loads((folder / "wizard.json").read_text())
+        del saved["form"], saved["retired"]
+        (folder / "wizard.json").write_text(json.dumps(saved))
+        answer = self.page.get(device)[1]
+        self.assertEqual((answer["form"], answer["channels"]), ("phases", []), "it goes on reporting phases until someone chooses otherwise")
+        self.assertEqual(self.job(self.page.post(f"{device}/config")[1]["job"])["state"], "ok")
+        self.assertIn("0.301 -> 9.99", clamp.read_text())
+        self.assertIn("set_channel", clamp.read_text())
+        self.assertIn("report_form: phases", (folder / "flexplus-ct.yaml").read_text())
 
     def test_a_change_asks_for_the_checks_again(self):
         device = self.create()

@@ -194,7 +194,8 @@ def try_result(lines):
     output = "\n".join(lines)
     refused = re.search(r"CONNACK \((\d+)\)", output)
     if refused and refused.group(1) != "0":
-        return False, "FLEX+'s broker refused the device. Was its identity revoked, or is the device id another one?"
+        return False, ("FLEX+'s broker refused the device. Is the device id another one, or was its identity revoked? After a revoke, open the "
+                       "device on the Devices page in FLEX+, choose Issue identity, and add the new bundle in part 2: the device id stays the same.")
     subscribed = re.search(r"Subscribed \(mid: \d+\): (\d+)", output)
     if subscribed:
         if int(subscribed.group(1)) >= 128:

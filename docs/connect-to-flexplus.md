@@ -43,13 +43,14 @@ keeps one connection per client id, and each connection throws the other out.
 ## The topics
 
 `<thing>` is the device id you registered, `thing_name` in `thing.json`. The same file lists
-the first two and the last under `topics`.
+four of them under `topics`: `telemetry`, `state`, `command` and `info`.
 
 | Topic | Direction | QoS | Retained | Content |
 |---|---|---|---|---|
 | `<thing>/ems/telemetry` | Device to FLEX+ | 1 | No | [Telemetry](../spec/common-rules.md#telemetry): one report per reporting interval |
 | `<thing>/ems/state` | Device to FLEX+ | 1 | Yes | [State messages](../spec/common-rules.md#state-messages): on every change and as the answer to a command |
 | `<thing>/ems/live` | Device to FLEX+ | 0 | No | [Live view](../spec/common-rules.md#live-view): every 2 seconds, only while someone watches |
+| `<thing>/ems/info` | Device to FLEX+ | 1 | No | [The info message](../spec/common-rules.md#the-info-message): what the device is and, for a meter with channels, the name of each channel. Optional for a device without channels |
 | `<thing>/ems/cmd` | FLEX+ to device | 1 | No | [Commands](../spec/common-rules.md#commands): the device subscribes at QoS 1 |
 
 Every message the device sends is one JSON object that carries `"v": 1`.
@@ -62,7 +63,7 @@ connection.
 | The device | Allowed | Otherwise |
 |---|---|---|
 | Publishes | On topics under `<thing>/` only, and never on `<thing>/ems/cmd` | The broker disconnects the device |
-| Publishes with the retain flag | On `<thing>/ems/state` only | The broker disconnects the device |
+| Publishes with the retain flag | On `<thing>/ems/state` only. So never on `<thing>/ems/info` | The broker disconnects the device |
 | Subscribes | To `<thing>/ems/cmd`, written out in full, with no wildcard | The broker refuses the subscription |
 
 A device that connects and drops again every few seconds is usually breaking one of these
@@ -73,9 +74,20 @@ three.
 When the device loses its connection it reconnects on its own. Once it is back it:
 
 1. subscribes to `<thing>/ems/cmd` again;
-2. publishes its last state again, retained.
+2. publishes its last state again, retained;
+3. publishes its info message again, if it sends one, after that state.
 
 Without the second, FLEX+ never learns of a release the device made while it was offline.
+Without the third, a meter with channels may be left with channels FLEX+ does not know: FLEX+
+keeps only the newest info message it received while the device was registered.
+
+## A new certificate
+
+When FLEX+ issues a new identity for a device, because its key was lost or its old identity was
+revoked, the device id, the endpoint and the topics stay the same. Only `certificate.pem`, the
+`certificate_id` in `thing.json` and, if a new key was made, `private-key.pem` change. Replace
+those on the device and reconnect. See
+[A new identity for the same device](register-in-flexplus.md#a-new-identity-for-the-same-device).
 
 ## Try the bundle from a computer
 

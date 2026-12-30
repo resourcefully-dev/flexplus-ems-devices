@@ -45,29 +45,81 @@ These are the steps for an ESP32. [A Shelly](#a-shelly) has the same six, with i
 1. **Device type.** The ESP32 with CT clamps, or a Shelly.
 2. **Connect the board.** Reads the chip and the MAC address over USB, and suggests a device id
    that is different for every board. Then it makes the device's folder.
-3. **Electrical data.** The mains voltage, the clamps with their pins and the names of their
-   circuits, and the relay if there is one. FLEX+ shows the clamps as L1 to L3. The circuit names
-   are for the board's log and Home Assistant.
+3. **Electrical data.** The mains voltage, what the clamps are on, the clamps with their pins and
+   the names of their circuits, and the relay if there is one. See
+   [Phases or circuits](#phases-or-circuits).
 4. **Network and passwords.** One or two Wi-Fi networks, the password of the board's hotspot, and
    the options for Home Assistant and for updates over Wi-Fi.
 5. **Check.** Checks the configuration, starts a broker on your computer and flashes the board.
-   You see every message the board sends, checked against the basics of
-   [the profile](../spec/README.md), and the wizard plays FLEX+'s part: it sets the interval, asks
-   for the live view and, with a relay, sends a reduction. You can go on without passing.
+   You see every message the board sends, checked against [the profile](../spec/README.md) as
+   FLEX+ checks it: what FLEX+ would reject gets a cross here, an unknown key, a channel the
+   board's info message does not declare and a missing info message included. The wizard plays
+   FLEX+'s part: it sets the interval, asks for the live view and, with a relay, sends a
+   reduction. You can go on without passing.
 6. **Connect to FLEX+.** You choose where the board's private key is made. On your computer
    (recommended), the wizard makes it with a signing request for you to
-   [register the board](../docs/register-in-flexplus.md). In FLEX+, the key comes in the bundle.
-   Either way you download the bundle from FLEX+ and add it to the wizard. It checks the bundle,
-   tries it from your computer, flashes the board with it, and follows the board's log until it
-   has told FLEX+ that it started.
+   [register the board](../docs/register-in-flexplus.md): on the project's **Devices** page, with
+   **Add device**. In FLEX+, the key comes in the bundle. Either way you download the bundle from
+   FLEX+ and add it to the wizard. It checks the bundle, tries it from your computer, flashes the
+   board with it, and follows the board's log until it has told FLEX+ that it started. The board
+   forgets the interval and the rules of the test of step 5 at that moment, and asks FLEX+ for
+   its registered interval by itself.
 
-Afterwards, [check that it works](../docs/check-it-works.md) in FLEX+.
+Afterwards, [check that it works](../docs/check-it-works.md) on the device's page in FLEX+, and
+link the device, or each of its channels, to the asset it measures: on the asset, **Add
+sensor**. The alarm for a silent device starts with that link, not with the registration.
+
+### Phases or circuits
+
+In step 3 you say what the clamps are on:
+
+- **The phases of one connection.** One to three clamps. FLEX+ shows one meter, with a total and
+  L1 to L3. The circuit names are for the board's log and Home Assistant only.
+- **A circuit each.** One to six clamps. FLEX+ shows each clamp as a
+  [channel](../spec/common-rules.md#channels) with the name you give it, 1 to 32 characters, and
+  each channel can be linked to another asset.
+
+A channel belongs to one circuit for as long as the board lives, and FLEX+ knows it by its key.
+The wizard gives the keys, `c1`, `c2` and so on, and keeps them in `wizard.json`. When you change
+a clamp's name later, the wizard asks what the clamp is on now:
+
+- **The same circuit as before** is a rename. The channel keeps its key and its readings, and
+  FLEX+ shows the new name once the board has sent it.
+- **Another circuit than before** gives the clamp a key the board never had. In FLEX+ a new
+  channel appears, which starts empty and has to be linked to its asset. The old channel keeps
+  the readings it has.
+
+A key is never used twice: the key of a clamp that moved or was taken away is remembered as
+retired. Changing a board from phases to a circuit each is described under
+[From phases to channels](../devices/esphome/ct-clamp/README.md#from-phases-to-channels).
+
+### A new identity for a device that has one
+
+When the identity of a device was revoked in FLEX+, when its key was lost, or when the bundle
+leaked, the device keeps its device id. In FLEX+, open the device on the **Devices** page and
+choose **Issue identity** (after **Revoke identity**, if the old certificate is still active).
+Then, in step 6 of the wizard:
+
+1. With the key made on your computer, paste the same signing request again. To replace the key
+   as well, choose **Make another key** first and paste the new request.
+2. Add the new bundle in part 2. It replaces the old one in the device's folder.
+3. Try it, and connect the device again: the board is flashed with the new certificate, and a
+   Shelly gets it over Wi-Fi.
+
+Nothing else changes: the device, its readings and its links in FLEX+ stay as they are.
 
 The readings depend on your clamps. To
 [calibrate them](../devices/esphome/ct-clamp/README.md#calibrate-the-clamps), edit
-`packages/ct-clamp.yaml` in the device's folder and flash again. The wizard never changes that
-file. It does write `flexplus-ct.yaml` again, and brings `flexplus_profile.h` up to date with your
-copy of this repository, so leave those two to the wizard.
+`packages/ct-clamp.yaml` in the device's folder and flash again. The wizard never changes your
+calibration. It does write `flexplus-ct.yaml` again, and brings `flexplus_profile.h` up to date
+with your copy of this repository, so leave those two to the wizard.
+
+A folder made before boards could report channels is brought up to date the first time you
+check or flash it: the wizard adds what the new `flexplus_profile.h` needs to
+`packages/ct-clamp.yaml`, `flexplus-profile.yaml` and the two `connect-` files, and leaves the
+rest of them, your calibration included, as it is. Such a board goes on reporting phases until
+you choose otherwise in step 3. If the wizard cannot change one of these files because it was
+rewritten by hand, it says which, and changes none.
 
 ## A Shelly
 
@@ -101,8 +153,9 @@ Shelly measures.
    then puts the certificate and the key on the Shelly, points it at FLEX+'s broker, removes what
    the test left on it, restarts it and waits until it is connected.
 
-In FLEX+, register a Shelly as a **FLEX+ MQTT device**, as step 6 says: that is the kind FLEX+
-takes channels from. FLEX+ steers one switch of a device for now, the one whose switch id you
+In FLEX+, register a Shelly on the **Devices** page with the device kind **FLEX+ MQTT device**,
+as step 6 says: that is the kind FLEX+ takes channels from. Its channels show on the device's
+page once it has connected, and each is linked to its asset from there or with **Add sensor**. FLEX+ steers one switch of a device for now, the one whose switch id you
 give when you link the switch to an asset.
 
 What the wizard does not do:
@@ -152,6 +205,8 @@ you can go on by hand in it with the commands of the manual.
 | "This page has no access to the wizard" | The wizard was started again. Use the address it printed last |
 | Port 1883 is taken | Another broker runs on this computer. The message names it. If Homebrew started it: `brew services stop mosquitto` |
 | The board is flashed and no message arrives | Choose "Show the board's log". The board and the computer have to be on the same network, and the computer's firewall has to let `mosquitto` in. Check the address of step 5 |
+| Step 5 says no info message followed the answer | The device runs firmware or a script from before channels. Flash the board again, or set the Shelly up again, with a current copy of this repository |
+| The try of step 6 says the broker refused the device | The device id is another one than the bundle's, or the identity was revoked: see [A new identity for a device that has one](#a-new-identity-for-a-device-that-has-one) |
 | A test of step 5 gets a cross | The page says why. A late report often means that the board's clock is not set: it needs a time server, so a network with internet |
 | The board does not answer a reduction with `reduce` | The page shows the reason. `min_gap` means that the last one ended less than five minutes ago |
 

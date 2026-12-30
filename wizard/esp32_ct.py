@@ -26,6 +26,10 @@ CLAMP_PINS = (39, 34, 35, 32, 33, 36)  # ADC1; the first three are the defaults,
 RELAY_PINS = (26, 27, 25, 16, 17, 18, 19, 21, 22, 23, 32, 33)
 DEFAULT_VOLTAGE = 230
 CIRCUIT_MAX = 40
+# What the clamps are on: the phases of one connection, or a circuit each, which FLEX+ calls channels.
+PHASES, CHANNELS = "phases", "channels"
+PHASE_CLAMPS = 3
+CHANNEL_NAME_MAX = 32  # FLEX+'s limit for the name of a channel
 FLEXPLUS_KEYS = ("flexplus_endpoint", "flexplus_root_ca", "flexplus_certificate", "flexplus_private_key")
 
 
@@ -70,6 +74,78 @@ def update_profile(folder):
     return True
 
 
+# What a package of a folder made before channels lacks, and how it gets it. The files are changed
+# where they stand and never replaced: ct-clamp.yaml holds the calibration of the clamps, and the
+# others may hold changes of the installer's too.
+CLAMP_DEFAULTS = '  key: ""\n  name: ""\n'
+CLAMP_BOOT = (
+    "\n# The clamp's channel, when the board reports channels. Does nothing without a key.\n"
+    "esphome:\n  on_boot:\n    then:\n"
+    "      - lambda: 'flexplus::meter.set_channel(${clamp}, \"${key}\", \"${name}\");'\n"
+)
+OLD_BEGIN = 'flexplus::meter.begin("${thing_name}", id(sntp_time));'
+NEW_BEGIN = 'flexplus::meter.begin("${thing_name}", id(sntp_time), "${report_form}", "${flexplus_settings}");'
+SETTINGS = "# What the board stored of the other broker's commands, it forgets when it comes to this one.\nsubstitutions:\n  flexplus_settings: %s\n\n"
+
+
+def migrate_clamp(text):
+    if "set_channel" in text:
+        return text
+    if re.search(r"(?m)^esphome:", text):
+        raise UserError("packages/ct-clamp.yaml in this device's folder was changed in a way the wizard cannot bring up to date. "
+                        "Copy the one from devices/esphome/ct-clamp/packages over it, and put your calibration back in.")
+    text = text.replace("${phase}", "${clamp}").replace(
+        'vars phase ("1", "2" or "3") and adc_pin', 'vars clamp ("1", "2", and so on) and adc_pin')
+    if re.search(r"(?m)^defaults:\n", text):
+        text = re.sub(r"(?m)^defaults:\n((?:[ \t]+.*\n)*)", lambda match: match.group(0) + CLAMP_DEFAULTS, text, count=1)
+    else:
+        text = "defaults:\n" + CLAMP_DEFAULTS + "\n" + text
+    return text.rstrip("\n") + "\n" + CLAMP_BOOT
+
+
+def migrate_profile(text):
+    if "${report_form}" in text:
+        return text
+    if OLD_BEGIN not in text:
+        raise UserError("packages/flexplus-profile.yaml in this device's folder was changed in a way the wizard cannot bring up to date. "
+                        "Copy the one from devices/esphome/ct-clamp/packages over it.")
+    return text.replace(OLD_BEGIN, NEW_BEGIN)
+
+
+def migrate_connection(name):
+    def migrate(text):
+        if "flexplus_settings" in text:
+            return text
+        block = SETTINGS % name
+        return re.sub(r"(?m)^mqtt:", lambda match: block + match.group(0), text, count=1) if re.search(r"(?m)^mqtt:", text) else text + "\n" + block
+    return migrate
+
+
+MIGRATIONS = (("ct-clamp.yaml", migrate_clamp), ("flexplus-profile.yaml", migrate_profile),
+              ("connect-local.yaml", migrate_connection("local")), ("connect-flexplus.yaml", migrate_connection("flexplus")))
+
+
+def update_files(folder):
+    """Bring a device's folder up to date with the repository's: flexplus_profile.h as it is there,
+    and the packages of a folder made before channels changed to what that file and the wizard's
+    flexplus-ct.yaml now expect. Returns whether anything changed."""
+    changes = []
+    for name, migrate in MIGRATIONS:
+        path = folder / "packages" / name
+        if not path.is_file():
+            shutil.copy(SOURCE / "packages" / name, path)
+            changes.append(None)
+            continue
+        old = path.read_text(encoding="utf-8")
+        new = migrate(old)
+        if new != old:
+            changes.append((path, new))
+    for change in changes:  # only once every file could be brought up to date
+        if change:
+            change[0].write_text(change[1], encoding="utf-8")
+    return update_profile(folder) or bool(changes)
+
+
 # --- What the installer fills in -------------------------------------------------------------
 
 
@@ -81,7 +157,9 @@ def new_state(device_id, board):
         "port": board.get("port"),
         "board": board,
         "voltage": DEFAULT_VOLTAGE,
-        "clamps": [{"pin": CLAMP_PINS[0], "name": ""}],
+        "form": PHASES,
+        "clamps": [{"pin": CLAMP_PINS[0], "name": "", "key": ""}],
+        "retired": [],
         "relay": {"on": False, "pin": RELAY_PINS[0], "inverted": False},
         "wifi2": False,
         "api": False,
@@ -118,17 +196,65 @@ def entity_key(name):
     return re.sub(r"[^a-z0-9_-]", "_", name.lower())
 
 
-def electrical(data):
-    """Check step 3. Returns voltage, clamps and relay for the state."""
+def upgrade(state):
+    """A board saved before channels reports phases, as it did."""
+    if state.get("type") == TYPE:
+        state.setdefault("form", PHASES)
+        state.setdefault("retired", [])
+        for clamp in state.get("clamps", []):
+            clamp.setdefault("key", "")
+    return state
+
+
+def channel_list(state):
+    """The channels the board declares in its info message, in the order of its clamps."""
+    if state.get("form") != CHANNELS:
+        return []
+    return [{"key": clamp["key"], "name": clamp["name"]} for clamp in state["clamps"]]
+
+
+def new_key(used):
+    """A channel key this board never had: c1, c2 and so on."""
+    number = 1
+    while f"c{number}" in used:
+        number += 1
+    return f"c{number}"
+
+
+def c_escaped(name):
+    """A name as it stands between the quotes of a C++ string in the firmware. The bracket is
+    written as its code: ESPHome reads id(...) in a lambda as one of its own ids."""
+    return name.replace("\\", "\\\\").replace('"', '\\"').replace("(", "\\050")
+
+
+def electrical(data, state=None):
+    """Check step 3 against the board as it is saved. Returns form, voltage, clamps, retired and
+    relay for the state.
+
+    A channel's key is the wizard's to give, and stays with its circuit: a clamp that comes with its
+    key is the same circuit, renamed or not. A clamp that comes without one, or with "moved", is on
+    another circuit and gets a key the board never had; the key it had is retired, as is the key of
+    a clamp that is gone."""
+    state = state or {}
     fields = {}
+    form = data.get("form", PHASES)
+    if form not in (PHASES, CHANNELS):
+        raise UserError("Choose what the clamps are on.", {"form": "Choose one of the two."})
+    most = PHASE_CLAMPS if form == PHASES else len(CLAMP_PINS)
+    name_max = CIRCUIT_MAX if form == PHASES else CHANNEL_NAME_MAX
     voltage = whole(data.get("voltage"))
     if voltage is None or not 50 <= voltage <= 500:
         fields["voltage"] = "Fill in a whole number of volts from 50 to 500."
 
     clamps, names, pins = [], {}, {}
     given = data.get("clamps")
-    if not isinstance(given, list) or not 1 <= len(given) <= 3 or not all(isinstance(c, dict) for c in given):
-        raise UserError("A board has one to three clamps.", {"clamps": "Choose 1, 2 or 3."})
+    if not isinstance(given, list) or not 1 <= len(given) <= most or not all(isinstance(c, dict) for c in given):
+        if form == PHASES:
+            raise UserError("One connection has one to three phases, so one to three clamps.", {"clamps": "Choose 1, 2 or 3."})
+        raise UserError(f"A board has one to {most} clamps.", {"clamps": f"Choose 1 to {most}."})
+    held = [clamp.get("key") for clamp in state.get("clamps", []) if clamp.get("key")]
+    used = {*held, *state.get("retired", [])}
+    kept = set()
     for number, clamp in enumerate(given, 1):
         pin = whole(clamp.get("pin"))
         if pin not in CLAMP_PINS:
@@ -141,8 +267,10 @@ def electrical(data):
             name = text(clamp, "name").strip()
         except UserError as error:
             name, fields[f"name{number}"] = "", error.fields["name"]
-        if len(name) > CIRCUIT_MAX:
-            fields[f"name{number}"] = f"Use at most {CIRCUIT_MAX} characters."
+        if form == CHANNELS and not name and f"name{number}" not in fields:
+            fields[f"name{number}"] = "Name the circuit this clamp is on: FLEX+ shows the name."
+        elif len(name) > name_max:
+            fields[f"name{number}"] = f"Use at most {name_max} characters."
         elif "$" in name:
             fields[f"name{number}"] = "A name cannot hold a $: ESPHome reads it as a variable."
         else:
@@ -150,7 +278,16 @@ def electrical(data):
             if key in names:
                 fields[f"name{number}"] = f"Too much like the name of clamp {names[key]}: ESPHome cannot tell them apart."
             names.setdefault(key, number)
-        clamps.append({"pin": pin, "name": name})
+        key = clamp.get("key") if clamp.get("key") in held and clamp.get("key") not in kept and clamp.get("moved") is not True else ""
+        kept.add(key)
+        clamps.append({"pin": pin, "name": name, "key": key})
+    if form == CHANNELS:
+        for clamp in clamps:
+            if not clamp["key"]:
+                clamp["key"] = new_key(used)
+                used.add(clamp["key"])
+    kept.discard("")
+    retired = sorted({*state.get("retired", []), *(key for key in held if key not in kept)})
 
     relay = data.get("relay") if isinstance(data.get("relay"), dict) else {}
     on, pin = relay.get("on") is True, whole(relay.get("pin"))
@@ -162,8 +299,10 @@ def electrical(data):
         raise UserError("Some values need a correction.", fields)
     pin = pin if pin in RELAY_PINS else RELAY_PINS[0]
     return {
+        "form": form,
         "voltage": voltage,
         "clamps": clamps,
+        "retired": retired,
         "relay": {"on": on, "pin": pin, "inverted": relay.get("inverted") is True},
     }
 
@@ -268,6 +407,7 @@ def render_yaml(state):
         "substitutions:",
         f"  thing_name: {quoted(state['id'])}",
         f"  mains_voltage: {quoted(str(state['voltage']))}",
+        f"  report_form: {CHANNELS if state.get('form') == CHANNELS else PHASES}",
         "",
         "packages:",
         "  board: !include packages/board.yaml",
@@ -284,11 +424,13 @@ def render_yaml(state):
             f"  clamp_{index}: !include",
             "    file: packages/ct-clamp.yaml",
             "    vars:",
-            f"      phase: {quoted(str(index))}",
+            f"      clamp: {quoted(str(index))}",
             f"      adc_pin: {quoted('GPIO%d' % clamp['pin'])}",
         ]
         if clamp["name"]:
             lines.append(f"      circuit: {quoted(clamp['name'])}")
+        if state.get("form") == CHANNELS:
+            lines += [f"      key: {quoted(clamp['key'])}", f"      name: {quoted(c_escaped(clamp['name']))}"]
     if relay["on"]:
         lines += [
             "  relay: !include",

@@ -14,12 +14,18 @@ TELEMETRY = ('{"v":1,"ts":1796634000,"energy_import_wh":12.346,"energy_export_wh
 FIRST = '{"v":1,"ts":1796633940,"energy_import_wh":0,"energy_export_wh":0,"power_w":null}'
 STATE = '{"v":1,"reduced":false,"reason":"no_rules","ts":1796633862}'
 LIVE = '{"v":1,"ts":1796634990,"power_w":2990,"power_w_l1":2990,"current_a_l1":13}'
+# A board with channels, as the spec's worked example has it.
+INFO = {"v": 1, "ts": 1796637730, "model": "esp32-ct", "fw": "2.0.0", "name_c1": "Heat pump", "name_c2": "Car charger"}
+CHANNELS = {"v": 1, "ts": 1796637900, "energy_import_wh_c1": 12.3, "energy_export_wh_c1": 0, "power_w_c1": 1840,
+            "energy_import_wh_c2": 4.5, "energy_export_wh_c2": 0, "power_w_c2": None}
+CHANNEL_LIVE = {"v": 1, "ts": 1796637901, "power_w_c1": 1840, "current_a_c1": 8}
 
 
-def problems(kind, payload, qos=None, retain=None, topic=None):
+def problems(kind, payload, qos=None, retain=None, topic=None, declared=None):
     want = broker.TOPICS.get(kind, (1, False))
     return broker.check_message(ID, topic or f"{ID}/ems/{kind}", want[0] if qos is None else qos,
-                                want[1] if retain is None else retain, payload)
+                                want[1] if retain is None else retain, payload if isinstance(payload, str) else json.dumps(payload),
+                                declared=declared)
 
 
 class Messages(unittest.TestCase):
@@ -39,6 +45,47 @@ class Messages(unittest.TestCase):
             ("other", STATE, {}), ("state", STATE, {"topic": "another/ems/state"}),
         ):
             self.assertEqual(len(problems(kind, payload, **changes)), 1, (kind, payload, changes))
+
+    def test_info(self):
+        for right in (INFO, {**INFO, "ts": None}, {"v": 1, "ts": 1}, {**INFO, "name_c1": "é" * 32},
+                      {"v": 1, "ts": 1, **{f"name_c{n}": "x" for n in range(16)}}):
+            self.assertEqual(problems("info", right), [], right)
+        self.assertEqual(len(problems("info", INFO, retain=True)), 1, "FLEX+ allows a retained message on the state topic only")
+        for wrong in ({**INFO, "serial": "1"}, {**INFO, "name_l1": "Phase"}, {**INFO, "name_C1": "Upper"}, {**INFO, "name_toolongkey": "x"},
+                      {**INFO, "name_1c": "x"}, {**INFO, "name_c1": "a\tb"}, {**INFO, "name_c1": ""}, {**INFO, "name_c1": "x" * 33},
+                      {**INFO, "fw": "x" * 33}, {**INFO, "model": "a\x7fb"}, {**INFO, "model": 5}, {**INFO, "ts": "now"},
+                      {"v": 1, "ts": 1, **{f"name_c{n}": "x" for n in range(17)}}):
+            self.assertEqual(len(problems("info", wrong)), 1, wrong)
+
+    def test_channels(self):
+        declared = ["c1", "c2"]
+        self.assertEqual(problems("telemetry", CHANNELS, declared=declared), [])
+        self.assertEqual(problems("live", CHANNEL_LIVE), [])
+        only_c1 = {key: value for key, value in CHANNELS.items() if not key.endswith("_c2")}
+        self.assertEqual(problems("telemetry", only_c1, declared=declared), [], "a channel that could not be read is left out")
+        for wrong, words in (
+            ({**CHANNELS, "power_w": 1840}, "beside channel keys"),             # a total
+            ({**CHANNELS, "energy_import_wh": 1, "energy_export_wh": 0, "power_w": 1}, "beside channel keys"),
+            ({**CHANNELS, "power_w_l1": 1840}, "beside channel keys"),          # a phase
+            ({**CHANNELS, "voltage_v_c1": 230}, "beside channel keys"),         # not a report's key
+            ({**CHANNELS, "power_w_C3": 1}, "beside channel keys"),             # no channel key at all
+            ({key: value for key, value in CHANNELS.items() if key != "energy_export_wh_c2"}, "has to be a number"),
+            ({**CHANNELS, "energy_import_wh_c1": None}, "has to be a number"),  # a counter is never null
+        ):
+            found = problems("telemetry", wrong, declared=declared)
+            self.assertEqual(len(found), 1, wrong)
+            self.assertIn(words, found[0])
+        self.assertIn("does not declare", problems("telemetry", CHANNELS, declared=["c1"])[0])
+        self.assertIn("no info message", problems("telemetry", CHANNELS)[0])
+        self.assertEqual(len(problems("live", {**CHANNEL_LIVE, "power_w": 1840})), 1)
+        self.assertEqual(len(problems("live", {**CHANNEL_LIVE, "current_a_l1": 8})), 1)
+        self.assertEqual(len(problems("live", {"v": 1, "ts": 1, "power_w_c1": None})), 1)
+
+    def test_unknown_keys_in_a_report(self):
+        report = json.loads(TELEMETRY)
+        for wrong in ({**report, "voltage_v": 230}, {**report, "soc_pct": 50}, {**report, "power_w_C1": 1},
+                      {key: value for key, value in report.items() if key != "energy_export_wh_l1"}):
+            self.assertEqual(len(problems("telemetry", wrong)), 1, wrong)
 
     def test_own_topics(self):
         # A Shelly's firmware says under its id whether it is connected. Only such a device may.
@@ -115,6 +162,49 @@ class Session(unittest.TestCase):
             self.assertTrue(self.local.result()["clock"])
             self.say("telemetry", TELEMETRY)
             self.assertEqual(self.local.result()["late"], [])
+
+    def test_a_board_with_channels_has_to_say_so(self):
+        self.local.wants_info = True
+        self.say("telemetry", CHANNELS)
+        self.assertIn("no info message", self.local.messages[-1]["problems"][0])
+        self.say("info", {**INFO, "name_l1": "Phase"})
+        self.assertFalse(self.local.result()["info"]["heard"], "an info FLEX+ rejects declares nothing")
+        self.say("info", {key: value for key, value in INFO.items() if key != "name_c2"})
+        self.say("telemetry", CHANNELS)
+        self.assertIn("does not declare", self.local.messages[-1]["problems"][0])
+        self.say("info", INFO)  # the newest one counts
+        before = self.local.result()["problems"]
+        self.local.ask("interval")
+        self.answer("config")
+        self.say("telemetry", {**CHANNELS, "power_w_c1": None})
+        self.say("telemetry", CHANNELS)
+        self.local.ask("live")
+        self.say("live", CHANNEL_LIVE)
+        result = self.local.result()
+        self.assertEqual((result["problems"], result["reports"], result["power"]), (before, 2, True))
+        self.assertEqual(result["info"], {"wanted": True, "heard": True, "after_interval": False})
+        self.assertEqual(self.passed, [], "the info before the interval is the one FLEX+ may have dropped")
+        self.say("info", INFO)
+        self.assertEqual(self.passed, [ID])
+        self.assertTrue(self.local.result()["info"]["after_interval"])
+        self.local.ask("interval")  # and again after every answer
+        self.answer("config")
+        self.assertFalse(self.local.result()["passed"])
+
+    def test_a_missing_info_is_late(self):
+        self.local.wants_info = True
+        with mock.patch("broker.time.monotonic") as clock:
+            clock.return_value = 1000
+            self.local.ask("interval")
+            self.answer("config")
+            clock.return_value += broker.ANSWER_SECONDS + 1
+            self.assertIn("info", self.local.result()["late"])
+            self.say("info", INFO)
+            self.assertNotIn("info", self.local.result()["late"])
+        self.local.wants_info = False  # a meter without channels need not send one
+        self.local.ask("interval")
+        self.answer("config")
+        self.assertNotIn("info", self.local.result()["late"])
 
     def test_another_answer_does_not_count(self):
         self.local.ask("interval")
