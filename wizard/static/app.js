@@ -326,7 +326,7 @@ function progress(done, kind) {
 function deviceType() {
   return [
     ...title("Which device is it?"),
-    choice("esp32-ct", "ESP32 with CT clamps (ESPHome)", "A board with one to three current clamps, with or without a relay. Plugged into this computer over USB.",
+    choice("esp32-ct", "ESP32 with CT clamps (ESPHome)", "A board with current clamps, on the phases of one connection or on a circuit each, with or without a relay. Plugged into this computer over USB.",
       !toolsFound("esp32-ct") && "This needs ESPHome, which is not installed. Start shows how to install it."),
     choice("shelly", "Shelly", "A Shelly with a power meter and scripts: a Pro 3EM, a Pro EM-50, a Plus 1PM or a Plus 2PM. " +
       "Fresh from its box or on your network already. No cable: the wizard reaches it over Wi-Fi."),
@@ -409,19 +409,49 @@ function connectBoard() {
 
 function electricalData() {
   const clamps = h("div", {});
-  const count = select([[1, "1"], [2, "2"], [3, "3"]], device.clamps.length);
-  const current = [0, 1, 2].map((n) => device.clamps[n] || { pin: null, name: "" });
+  const most = status.clamp_pins.length;
+  const held = device.form === "channels"; // the board reports channels already, so its clamps have their keys
+  let chosenForm = held ? "channels" : "phases";
+  const count = h("select", {});
+  const current = status.clamp_pins.map((_, n) => ({ pin: null, name: "", key: "", ...(device.clamps[n] || {}) }));
   for (const clamp of current) {
     if (clamp.pin === null) clamp.pin = status.clamp_pins.find((pin) => !current.some((other) => other.pin === pin));
   }
-  const inputs = current.map((clamp, n) => ({
+  const inputs = current.map((clamp) => ({
+    key: held ? clamp.key : "",
     pin: select(status.clamp_pins.map((pin) => [pin, `GPIO${pin}`]), clamp.pin),
-    name: h("input", { value: clamp.name, maxlength: 40, autocomplete: "off", placeholder: `L${n + 1}` }),
+    name: h("input", { value: clamp.name, autocomplete: "off" }),
+    // Only asked for a clamp that has a key: a new name alone does not say which of the two it is.
+    moved: select([["same", "The same circuit as before"], ["moved", "Another circuit than before"]], "same"),
   }));
-  const showClamps = () => clamps.replaceChildren(...inputs.slice(0, Number(count.value)).map((input, n) =>
-    h("fieldset", {}, h("legend", {}, `Clamp ${n + 1}, shown in FLEX+ as L${n + 1}`), h("div", { class: "row" },
-      field(`pin${n + 1}`, "Pin", input.pin), field(`name${n + 1}`, "Circuit (optional)", input.name, "For example Kitchen")))));
+  const showCount = () => {
+    const limit = chosenForm === "channels" ? most : 3;
+    const now = Math.min(Number(count.value) || device.clamps.length, limit);
+    count.replaceChildren(...Array.from({ length: limit }, (_, n) => h("option", { value: n + 1 }, String(n + 1))));
+    count.value = String(now);
+  };
+  const showClamps = () => {
+    const channels = chosenForm === "channels";
+    clamps.replaceChildren(...inputs.slice(0, Number(count.value)).map((input, n) => {
+      input.name.maxLength = channels ? 32 : 40;
+      input.name.placeholder = channels ? "" : `L${n + 1}`;
+      return h("fieldset", {}, h("legend", {}, channels ? `Clamp ${n + 1}` + (input.key ? `, channel ${input.key}` : "") : `Clamp ${n + 1}, shown in FLEX+ as L${n + 1}`),
+        h("div", { class: "row" }, field(`pin${n + 1}`, "Pin", input.pin),
+          channels ? field(`name${n + 1}`, "Circuit", input.name, "The name FLEX+ shows for this channel, for example Heat pump. At most 32 characters.")
+            : field(`name${n + 1}`, "Circuit (optional)", input.name, "For example Kitchen")),
+        channels && input.key && field(`moved${n + 1}`, "If you change the name: what is this clamp on now?", input.moved,
+          "The same circuit keeps its channel and its readings in FLEX+ under the new name. Another circuit gets a new channel, which starts empty and has to be linked to its asset; the old channel keeps the readings it has."));
+    }));
+  };
+  const pick = (value) => { chosenForm = value; showCount(); showClamps(); };
+  const option = (value, heading, text) => h("label", { class: "option" },
+    h("input", { type: "radio", name: "form", value, checked: chosenForm === value, onchange: () => pick(value) }),
+    h("span", {}, h("strong", {}, heading), h("span", { class: "soft" }, text)));
+  const formChoice = h("fieldset", { class: "options" }, h("legend", {}, "What are the clamps on?"),
+    option("phases", "The phases of one connection", "One to three clamps. FLEX+ shows one meter, with a total and L1 to L3."),
+    option("channels", "A circuit each", `One to ${most} clamps. FLEX+ shows each clamp as a channel with its own name, and each can be linked to another asset.`));
   count.addEventListener("change", showClamps);
+  showCount();
   showClamps();
 
   const relayPin = select(status.relay_pins.map((pin) => [pin, `GPIO${pin}`]), device.relay.pin);
@@ -430,20 +460,27 @@ function electricalData() {
     checkbox("inverted", "Active low", device.relay.inverted, "For a relay board that switches on when its input is low. After a start the relay has to be off."),
     h("p", { class: "soft" }, "Relay off is normal operation, so wire the contactor so that the load runs while the relay is off. See ",
       link(MANUAL + "#wire-the-relay", "Wire the relay"), "."));
+  const wasPhases = !held && device.done.connected;
   return [
     ...title("Electrical data"),
     form("Save and continue", async (node) => {
       device = await ours("electrical", {
+        form: chosenForm,
         voltage: Number(value(node, "voltage") || NaN),
-        clamps: inputs.slice(0, Number(count.value)).map((input) => ({ pin: Number(input.pin.value), name: input.name.value })),
+        clamps: inputs.slice(0, Number(count.value)).map((input) => ({
+          pin: Number(input.pin.value), name: input.name.value, key: input.key, moved: input.moved.value === "moved" })),
         relay: { on: ticked(node, "relay"), pin: Number(relayPin.value), inverted: ticked(node, "inverted") },
       });
       go(4);
     },
     h("section", {}, field("voltage", "Mains voltage (V)", h("input", { type: "number", value: device.voltage, min: 50, max: 500, step: 1 }),
       "230 in most of Europe. A clamp measures current only: the power is that current times this voltage."),
-    field("clamps", "Number of clamps", count)), clamps,
-    note("", h("p", {}, "FLEX+ shows the clamps as L1 to L3 for now. The circuit names are for the board's log and Home Assistant. ",
+    formChoice, field("clamps", "Number of clamps", count)), clamps,
+    wasPhases && note("warn", h("p", {}, "This board reports to FLEX+ as one meter. When you change it to a circuit each, the readings it has in FLEX+ stay with the board, ",
+      "every channel starts empty, and the board's asset has to be linked to one of the channels. A relay stays linked as it is. See ",
+      link(MANUAL + "#from-phases-to-channels", "From phases to channels"), ".")),
+    note("", h("p", {}, "A channel belongs to one circuit for as long as the board lives: the wizard gives each a key (c1, c2 and so on) and never uses a key twice. ",
+      "In the phases form the circuit names are for the board's log and Home Assistant only. ",
       "The readings depend on your clamps: see ", link(MANUAL + "#calibrate-the-clamps", "Calibrate the clamps"), ".")),
     h("section", {}, h("h2", {}, "Relay"), checkbox("relay", "The board has a relay that FLEX+ may switch", device.relay.on,
       "The board then is a meter with one switch.", (event) => (relay.hidden = !event.target.checked)), relay)),
@@ -853,10 +890,12 @@ function check() {
   // A line of the checklist: ticked, crossed when the board refused or is late, or open with what to wait for.
   const NO_ANSWER = shelly ? "The Shelly did not answer. Is it still connected? Choose Set up the Shelly again in part 2."
     : "The board did not answer. Is it still connected? Choose \"Show the board's log\" in part 3: it has to say \"Connected\" after [mqtt].";
+  const NO_INFO = "No info message followed the answer. FLEX+ learns the channels from it, and the one after this answer is the only one it is sure to get: " +
+    (shelly ? "set up the Shelly again in part 2, so that it runs the current script." : "flash the board again in part 3, so that it runs the current firmware.");
   function item(ok, text, name, waiting) {
     const refused = !ok && answerOf(name);
     const late = !ok && test && test.late.includes(name);
-    const why = refused || (late && (name === "reports" ? lateReports() : NO_ANSWER));
+    const why = refused || (late && (name === "reports" ? lateReports() : name === "info" ? NO_INFO : NO_ANSWER));
     const state = ok ? "ticked" : why ? "crossed" : "";
     return h("li", { class: `item ${state}` },
       h("span", { class: "box", role: "img", "aria-label": { ticked: "Done", crossed: "Failed" }[state] || "Not done yet" }, { ticked: "✓", crossed: "✕" }[state] || ""),
@@ -909,6 +948,7 @@ function check() {
     const seen = test || { answers: {}, reports: 0 };
     reportList.replaceChildren(
       item(seen.interval, `The ${it()} confirms the interval`, "interval"),
+      seen.info && seen.info.wanted && item(seen.info.after_interval, `The ${it()} names its channels in an info message right after that`, "info"),
       item(seen.reports >= 2 && seen.power, `Two reports arrive by themselves after that (${Math.min(seen.reports, 2)} of 2)`, "reports",
         seen.interval && (seen.reports ? "Wait 1 minute for the second report" : "Wait up to 1 minute for the first report")));
     liveList.replaceChildren(
@@ -925,7 +965,7 @@ function check() {
       live.hidden = !test.live;
       if (test.live) {
         const box = (name, watts, amps) => h("div", {}, name, h("strong", {}, `${watts} W`), amps === undefined ? "" : `${amps} A`);
-        if (shelly && device.channels.length) {
+        if (device.channels.length) {
           live.replaceChildren(...device.channels.map((channel) => test.live[`power_w_${channel.key}`] === undefined
             ? h("div", {}, channel.name, h("strong", {}, "No reading"))
             : box(`${channel.name} (${channel.key})`, test.live[`power_w_${channel.key}`], test.live[`current_a_${channel.key}`])));
@@ -995,7 +1035,7 @@ function connectFlexplus() {
   const keyChoice = h("fieldset", { class: "options" }, h("legend", {}, `Where is the ${it()}'s private key made?`),
     option("here", "On this computer (recommended)", "The key never leaves this computer. FLEX+ gets a signing request and signs it."),
     option("flexplus", "In FLEX+", "FLEX+ makes the key and gives it to you once, with the other files."));
-  const fields = [["Sensor kind", "FLEX+ MQTT device"], ["Device id", device.id], ["Display name", "The name people see in FLEX+"],
+  const fields = [["Device kind", "FLEX+ MQTT device"], ["Device id", device.id], ["Display name", "The name people see in FLEX+"],
     ["Reporting interval", "Five minutes, unless you need another"],
     ["Device key", here ? "Certificate signing request. Paste the request above." : "Generate a key in FLEX+"]];
   const keyTag = here ? (device.csr ? tag("good", "Key made") : tag("", "Not made yet"))
@@ -1005,11 +1045,15 @@ function connectFlexplus() {
     here && (device.csr ? request() : h("div", { class: "buttons" }, button("Make the key and the request", doing(keyProblem, makeKey(false)), { class: "main" }))),
     here && keyProblem,
     !here && device.csr && note("warn", h("p", {}, "A key was made on this computer before. It is replaced by the private-key.pem that FLEX+ gives you.")),
-    h("p", {}, "In FLEX+, open the asset and choose ", h("strong", {}, "Add sensor"), ". Enter:"),
+    h("p", {}, "In FLEX+, open the project's ", h("strong", {}, "Devices"), " page and choose ", h("strong", {}, "Add device"), ". Enter:"),
     h("dl", {}, fields.flatMap(([name, text]) => [h("dt", {}, name), h("dd", {}, text)])),
-    h("p", {}, here ? "When you save the sensor, FLEX+ signs the request and offers the bundle to download."
-      : "When you save the sensor, FLEX+ offers the bundle to download. It shows the private key only this once, so download every file before you close the dialog."),
-    h("p", {}, "FLEX+ raises an alarm when a registered device stays silent, so do this on the day you install. ", link(DOCS + "docs/register-in-flexplus.md", "Register in FLEX+"), " has the details."));
+    h("p", {}, here ? "When you add the device, FLEX+ signs the request and offers the bundle to download, as separate files or with "
+      : "When you add the device, FLEX+ offers the bundle to download. It shows the private key only this once, so download it before you close the dialog, on its own or with ",
+      h("strong", {}, "Download all as ZIP"), "."),
+    h("p", {}, "The device kinds are offered to owners of the workspace. Adding the device links it to no asset yet and raises no alarm: ",
+      "the alarm for a silent device starts when you link it to an asset, after part 4. ", link(DOCS + "docs/register-in-flexplus.md", "Register in FLEX+"), " has the details."),
+    h("p", { class: "soft" }, "Is the device in FLEX+ already, and was its identity revoked or its key lost? Add nothing new: open the device on the Devices page, choose ",
+      h("strong", {}, "Issue identity"), ", and add the new bundle in part 2. The device id stays the same."));
 
   // The bundle
   const bundleProblem = h("div", {});
@@ -1111,7 +1155,7 @@ function connectFlexplus() {
   connectProblem.after_ = () => { if (!stop.hidden) connectButton.disabled = true; };
   const connectSection = h("section", {}, h("div", { class: "head" }, h("h2", {}, `4. Connect the ${it()}`), connectTag),
     h("p", { class: "soft" }, shelly ? "Puts the certificate and the key on the Shelly, points it at FLEX+'s broker, restarts it and waits until it is connected. What the local test left on it is removed."
-      : "Builds the identity into the firmware, flashes the board over USB and follows its log until it has told FLEX+ that it started."),
+      : "Builds the identity into the firmware, flashes the board over USB and follows its log until it has told FLEX+ that it started. The board forgets the interval and the rules of the local test, and asks FLEX+ for its own."),
     shelly ? hostChoice() : portChoice(), h("div", { class: "buttons" }, connectButton, stop), waiting, connectProblem, connectLog);
   if (device.job) {
     api(`jobs/${device.job}`).then((output) => { if (output.state === "running" && output.name.startsWith("Connect")) followConnect(device.job); }).catch(() => {});
@@ -1124,15 +1168,26 @@ function connectFlexplus() {
 }
 
 function finished() {
-  return h("section", {}, h("h2", {}, "Done: check it in FLEX+"),
+  const shelly = isShelly();
+  const channels = device.channels || [];
+  const names = channels.map((channel) => channel.name || channel.key).join(", ");
+  return h("section", {}, h("h2", {}, "Done: check it in FLEX+, and link it"),
+    h("p", {}, "On the project's ", h("strong", {}, "Devices"), " page, open the device:"),
     h("ol", {},
-      h("li", {}, "On the asset, under Sensors, ", h("strong", {}, "Last seen"), " shows a time."),
-      isShelly() ? h("li", {}, "FLEX+ sends the Shelly its reporting interval by itself, usually within a minute.")
-        : h("li", {}, "If the board took the 60-second interval of step 5, it still holds it. Open the sensor's settings and choose ", h("strong", {}, "Send interval again"), "."),
+      h("li", {}, h("strong", {}, "Last seen"), " shows a time."),
+      h("li", {}, `The ${it()} asks FLEX+ for its reporting interval, and FLEX+ sends it, usually within a minute. `, h("strong", {}, "Last state"),
+        " then reads \"Reporting interval stored\". If it does not after a few minutes, choose ", h("strong", {}, "Send interval again"), "."),
       h("li", {}, "The first report comes at the next multiple of the interval, and has no power yet. ", h("strong", {}, "Status"), " turns Online."),
-      h("li", {}, "Choose ", h("strong", {}, "Live"), isShelly() ? " with a load running, and see its power." : " with a load through a clamp, and see its power."),
-      isShelly() && device.channels.length > 0 && h("li", {}, `FLEX+ lists this Shelly's channels by name: ${device.channels.map((channel) => channel.name).join(", ")}. Link each one to the asset it measures.`),
-      device.relay.on && h("li", {}, "Link the relay: under Actuators choose ", h("strong", {}, "Add actuator"), `, with this device id and ${isShelly() ? (device.shelly.switches.length > 1 ? `the switch id of the switch FLEX+ should steer: ${device.shelly.switches.join(" or ")}` : `switch id ${device.shelly.switches[0]}`) : "switch id 0"}. See `, link(DOCS + "docs/register-in-flexplus.md#link-a-switch-as-an-actuator", "Link a switch as an actuator"), ".")),
+      h("li", {}, "Choose ", h("strong", {}, "Live"), shelly ? " with a load running, and see its power." : " with a load through a clamp, and see its power."),
+      channels.length > 0 && h("li", {}, "Under ", h("strong", {}, "Channels"), `, FLEX+ lists what the ${it()} measures by name: ${names}. They appear once the ${it()} has answered its interval.`)),
+    h("p", {}, "Then link it, which is a step of its own:"),
+    h("ol", {},
+      channels.length > 0
+        ? h("li", {}, "Per channel, choose ", h("strong", {}, "Link to an asset"), " on the device's page, or open the asset and choose ", h("strong", {}, "Add sensor"),
+          ", then the sensor kind ", h("strong", {}, "Device of this project"), " and the channel. Each channel goes to the asset whose circuit it measures.")
+        : h("li", {}, "Open the asset the device measures and choose ", h("strong", {}, "Add sensor"), ", then the sensor kind ", h("strong", {}, "Device of this project"), " and this device."),
+      h("li", {}, "Set ", h("strong", {}, "Alarm when silent for (min)"), ". The alarm for a silent device starts now, with the link."),
+      device.relay.on && h("li", {}, "Link the relay: under Actuators choose ", h("strong", {}, "Add actuator"), `, with this device id and ${shelly ? (device.shelly.switches.length > 1 ? `the switch id of the switch FLEX+ should steer: ${device.shelly.switches.join(" or ")}` : `switch id ${device.shelly.switches[0]}`) : "switch id 0"}. See `, link(DOCS + "docs/register-in-flexplus.md#link-a-switch-as-an-actuator", "Link a switch as an actuator"), ".")),
     h("p", {}, link(DOCS + "docs/check-it-works.md", "Check it works"), " has the rest, and what each failure looks like."),
     note("warn", h("p", {}, "Keep ", h("code", {}, device.folder), " private. It holds the passwords and the private key, also in its build folder. Keep it off shared drives and out of every repository.")),
     h("div", { class: "buttons" }, button("Back to Start", async () => { status = await api("status"); device = null; go(0); }, { class: "main" })));

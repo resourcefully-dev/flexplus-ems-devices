@@ -50,6 +50,30 @@ class Bundle(unittest.TestCase):
         self.refused(as_sent(demo_bundle(ID, csr, "key")), "another private key")
         self.assertNotEqual(bundle.make_request(self.runner, self.folder, ID, again=True), csr)
 
+    def test_a_new_identity_for_the_same_device(self):
+        """The identity was revoked in FLEX+ and issued again: another certificate, the same device id."""
+        csr = bundle.make_request(self.runner, self.folder, ID)
+        first = demo_bundle(ID, csr)
+        self.save(as_sent(first))
+        place = self.folder / "bundle"
+        key = (place / "private-key.pem").read_text()
+        again = demo_bundle(ID, csr)  # signed for the same request
+        self.assertNotEqual(again["certificate.pem"], first["certificate.pem"])
+        self.assertEqual(self.save(as_sent({"b.zip": zipped(again)}))["thing_name"], ID)
+        self.assertEqual((place / "certificate.pem").read_bytes(), again["certificate.pem"])
+        self.assertEqual((place / "private-key.pem").read_text(), key, "the key on this computer is still the device's")
+        # The key was lost with it: FLEX+ generates one, and it replaces what was here.
+        fresh = demo_bundle(ID)
+        self.save(as_sent(fresh))
+        self.assertEqual((place / "certificate.pem").read_bytes(), fresh["certificate.pem"])
+        self.assertEqual((place / "private-key.pem").read_text().strip(), fresh["private-key.pem"].decode().strip())
+
+    def test_the_demo_bundle_is_laid_out_as_flexplus_does(self):
+        thing = json.loads(self.generated["thing.json"])
+        self.assertEqual(sorted(thing), ["certificate_id", "endpoint", "environment", "thing_name", "topics"])
+        self.assertEqual(thing["topics"], {"telemetry": f"{ID}/ems/telemetry", "state": f"{ID}/ems/state",
+                                           "command": f"{ID}/ems/cmd", "info": f"{ID}/ems/info"})
+
     def test_key_from_flexplus_after_a_request(self):
         """The person made a request here, then chose Generate a key in FLEX+ after all."""
         csr = bundle.make_request(self.runner, self.folder, ID)
@@ -115,6 +139,7 @@ class TryResult(unittest.TestCase):
         self.assertEqual(bundle.try_result([sent, "Client x received CONNACK (0)", "Subscribed (mid: 1): 1"])[0], True)
         self.assertEqual(bundle.try_result([sent, "Client x received CONNACK (0)", "Subscribed (mid: 1): 128"])[0], False)
         self.assertEqual(bundle.try_result([sent, "Client x received CONNACK (5)"])[0], False)
+        self.assertIn("Issue identity", bundle.try_result([sent, "Client x received CONNACK (5)"])[1])
         self.assertIsNone(bundle.try_result([sent, "Client x received CONNACK (0)"])[0])
         for output, words in ((["Error: Connection refused"], "No connection"),
                               ([sent, "Error: The connection was lost"], "not active"),

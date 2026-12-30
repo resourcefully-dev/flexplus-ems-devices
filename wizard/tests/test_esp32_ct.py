@@ -10,7 +10,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from common import API_KEY, NETWORK, esp32_ct, state
+from common import API_KEY, NETWORK, OLD_PACKAGES, channels, esp32_ct, state
 from workspace import UserError, Workspace, check_device_id
 
 NASTY = ['plain-password', 'say "hi" now', "back\\slash\\n", "# not a comment", "a: b: c", "- list: 'x'",
@@ -73,6 +73,63 @@ class Electrical(unittest.TestCase):
         self.assertEqual(self.fields(named("a$b")), {"name1"})
         self.assertEqual(self.fields(named("a\nb")), {"name1"})
         self.assertEqual(self.fields(named("x" * 41)), {"name1"})
+
+
+class Channels(unittest.TestCase):
+    """Clamps on a circuit each: a name FLEX+ takes, and a key that stays with the circuit."""
+
+    def save(self, held, data):
+        held.update(esp32_ct.electrical(data, held))
+        return [(clamp["key"], clamp["name"]) for clamp in held["clamps"]]
+
+    def fields(self, data, held=None):
+        with self.assertRaises(UserError) as caught:
+            esp32_ct.electrical(data, held)
+        return set(caught.exception.fields)
+
+    def test_names_and_number(self):
+        self.assertEqual(self.fields(channels("Heat pump", "")), {"name2"})
+        self.assertEqual(self.fields(channels("x" * 33)), {"name1"})
+        self.assertEqual(self.fields(channels("a\tb")), {"name1"})
+        self.assertEqual(self.fields({**channels("a"), "form": "both"}), {"form"})
+        values = esp32_ct.electrical(channels("é" * 32, "b", "c", "d", "e", "f"))
+        self.assertEqual((values["form"], len(values["clamps"])), ("channels", 6))
+        self.assertEqual(self.fields(channels(*"abcdefg", pins=(*esp32_ct.CLAMP_PINS, 39))), {"clamps"})
+        self.assertEqual(self.fields({**channels("a", "b", "c", "d"), "form": "phases"}), {"clamps"})
+
+    def test_a_key_stays_with_its_circuit(self):
+        held = state()
+        self.assertEqual(self.save(held, channels("Heat pump", "Car charger")), [("c1", "Heat pump"), ("c2", "Car charger")])
+        again = lambda *clamps: {**channels(), "clamps": [{"pin": pin, **clamp} for pin, clamp in zip(esp32_ct.CLAMP_PINS, clamps)]}  # noqa: E731
+        # A rename: the same key.
+        self.assertEqual(self.save(held, again({"name": "Heat pump 2", "key": "c1"}, {"name": "Car charger", "key": "c2"})),
+                         [("c1", "Heat pump 2"), ("c2", "Car charger")])
+        self.assertEqual(held["retired"], [])
+        # Another circuit: a key the board never had, and the old one is not used again.
+        self.assertEqual(self.save(held, again({"name": "Heat pump 2", "key": "c1"}, {"name": "Boiler", "key": "c2", "moved": True})),
+                         [("c1", "Heat pump 2"), ("c3", "Boiler")])
+        self.assertEqual(held["retired"], ["c2"])
+        # A clamp taken away retires its key; one that comes later gets the next.
+        self.save(held, again({"name": "Heat pump 2", "key": "c1"}))
+        self.assertEqual(self.save(held, again({"name": "Heat pump 2", "key": "c1"}, {"name": "Car charger"})),
+                         [("c1", "Heat pump 2"), ("c4", "Car charger")])
+        self.assertEqual(held["retired"], ["c2", "c3"])
+        # A key that is not the board's, or sent twice, is not taken.
+        self.assertEqual(self.save(held, again({"name": "a", "key": "c9"}, {"name": "b", "key": "c4"}, {"name": "c", "key": "c4"})),
+                         [("c5", "a"), ("c4", "b"), ("c6", "c")])
+        self.assertEqual(held["retired"], ["c1", "c2", "c3"])
+        # Back to phases: the channels are over, and their keys with them.
+        self.save(held, {"voltage": 230, "clamps": [{"pin": 39, "name": ""}], "relay": {"on": False}})
+        self.assertEqual((held["form"], held["clamps"][0]["key"], held["retired"]), ("phases", "", ["c1", "c2", "c3", "c4", "c5", "c6"]))
+        self.assertEqual(self.save(held, channels("a")), [("c7", "a")])
+
+    def test_a_board_from_before_channels_reports_phases(self):
+        old = state()
+        del old["form"], old["retired"], old["clamps"][0]["key"]
+        new = esp32_ct.upgrade(old)
+        self.assertEqual((new["form"], new["retired"], new["clamps"][0]["key"]), ("phases", [], ""))
+        self.assertEqual(esp32_ct.channel_list(new), [])
+        self.assertIn("report_form: phases", esp32_ct.render_yaml(new))
 
 
 class Network(unittest.TestCase):
@@ -143,6 +200,9 @@ class Render(unittest.TestCase):
     def combinations(self):
         for clamps, named, relay, wifi2, api, ota in itertools.product((1, 2, 3), *[(False, True)] * 5):
             names = ['Kitchen: "1" # \\x', "Wärmepumpe", "{{ 1 }}"] if named else ["", "", ""]
+            if clamps == 3 and named and not wifi2:  # with channels too: six clamps, awkward names
+                yield self.with_channels(relay={"on": relay, "pin": 26, "inverted": False}, wifi2=wifi2, api=api, ota=ota,
+                                         connection="flexplus" if ota else "local")
             yield state(
                 clamps=[{"pin": pin, "name": name} for pin, name in zip((39, 34, 35)[:clamps], names)],
                 relay={"on": relay, "pin": 26, "inverted": relay and clamps == 2},
@@ -162,6 +222,23 @@ class Render(unittest.TestCase):
                 self.assertIn(json.loads(name), [clamp["name"] for clamp in item["clamps"]])
             for file in re.findall(r"packages/[a-z-]+\.yaml", text):
                 self.assertTrue((esp32_ct.SOURCE / file).is_file(), file)
+            self.assertIn(f"report_form: {item['form']}", text)
+            self.assertEqual(text.count("      key: "), len(item["clamps"]) if item["form"] == "channels" else 0)
+
+    def test_channel_names_reach_the_firmware_whole(self):
+        item = self.with_channels()
+        text = esp32_ct.render_yaml(item)
+        self.assertEqual(json.loads(re.findall(r"      key: (.*)", text)[1]), "c2")
+        # As the firmware's C++ reads them back, out of the string the package puts them in.
+        for written, clamp in zip(re.findall(r"      name: (.*)", text), item["clamps"]):
+            escaped = json.loads(written)
+            self.assertNotIn("(", escaped)
+            self.assertEqual(re.sub(r'\\(050|.)', lambda match: "(" if match.group(1) == "050" else match.group(1), escaped), clamp["name"])
+
+    def with_channels(self, **changes):
+        names = ['Kitchen: "1" # \\x', "Wärmepumpe id(sntp_time)", "{{ 1 }}", "a'b)c(", "é" * 32, "plain"]
+        values = esp32_ct.electrical(channels(*names))
+        return state(**{**values, **changes})
 
     @unittest.skipUnless(shutil.which("esphome"), "esphome is not installed")
     def test_esphome_accepts_every_combination(self):
@@ -194,6 +271,69 @@ class Render(unittest.TestCase):
                 with self.subTest(number):
                     self.assertEqual(code, 0, output[-1500:])
                     self.assertIn("Configuration is valid", output)
+
+
+class OldFolder(unittest.TestCase):
+    """A device folder made before channels: its packages are brought up to date where they stand."""
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.folder)
+        esp32_ct.copy_files(self.folder)
+        for file in OLD_PACKAGES.glob("*.yaml"):
+            shutil.copy(file, self.folder / "packages" / file.name)
+        self.clamp = self.folder / "packages" / "ct-clamp.yaml"
+        # The installer's own calibration, and a change of their own in another package.
+        self.clamp.write_text(self.clamp.read_text().replace("0.290 -> 8.35", "0.301 -> 9.99\n          - 0.500 -> 16.50"))
+        board = self.folder / "packages" / "board.yaml"
+        board.write_text(board.read_text() + "# mine\n")
+
+    def test_brought_up_to_date_with_its_calibration(self):
+        self.assertIn("${phase}", self.clamp.read_text())
+        self.assertTrue(esp32_ct.update_files(self.folder))
+        text = self.clamp.read_text()
+        self.assertIn("          - 0.301 -> 9.99\n          - 0.500 -> 16.50\n", text)
+        self.assertNotIn("${phase}", text)
+        for part in ("flexplus::meter.sample(${clamp}, x, ${mains_voltage});", 'set_channel(${clamp}, "${key}", "${name}")', '  key: ""\n  name: ""\n'):
+            self.assertIn(part, text)
+        packages = self.folder / "packages"
+        self.assertIn('"${report_form}", "${flexplus_settings}"', (packages / "flexplus-profile.yaml").read_text())
+        self.assertIn("flexplus_settings: local", (packages / "connect-local.yaml").read_text())
+        self.assertIn("flexplus_settings: flexplus", (packages / "connect-flexplus.yaml").read_text())
+        self.assertTrue((packages / "board.yaml").read_text().endswith("# mine\n"))
+        self.assertFalse(esp32_ct.update_files(self.folder), "once is enough")
+        # A calibration changed afterwards stays as well.
+        self.clamp.write_text(self.clamp.read_text().replace("0.301 -> 9.99", "0.302 -> 9.98"))
+        self.assertFalse(esp32_ct.update_files(self.folder))
+        self.assertIn("0.302 -> 9.98", self.clamp.read_text())
+
+    def test_a_package_it_cannot_change_stops_it(self):
+        profile = self.folder / "packages" / "flexplus-profile.yaml"
+        profile.write_text(profile.read_text().replace("flexplus::meter.begin(", "flexplus::meter.begin_mine("))
+        before = self.clamp.read_text()
+        with self.assertRaises(UserError):
+            esp32_ct.update_files(self.folder)
+        self.assertEqual(self.clamp.read_text(), before, "nothing is changed when not everything can be")
+
+    def test_a_missing_package_is_copied(self):
+        (self.folder / "packages" / "connect-flexplus.yaml").unlink()
+        self.assertTrue(esp32_ct.update_files(self.folder))
+        self.assertEqual((self.folder / "packages" / "connect-flexplus.yaml").read_text(),
+                         (esp32_ct.SOURCE / "packages" / "connect-flexplus.yaml").read_text())
+
+    @unittest.skipUnless(shutil.which("esphome"), "esphome is not installed")
+    def test_esphome_accepts_the_folder_in_both_forms(self):
+        esp32_ct.update_files(self.folder)
+        _, entries = esp32_ct.network(NETWORK, {})
+        esp32_ct.write_secrets(self.folder, {**entries, "local_broker": "192.0.2.1"})
+        for item in (state(clamps=[{"pin": 39, "name": "", "key": ""}, {"pin": 34, "name": "Kitchen", "key": ""}]),
+                     state(**esp32_ct.electrical(channels("Heat pump", 'Car "charger" id(x)', "c", "d")))):
+            esp32_ct.write_yaml(self.folder, item)
+            result = subprocess.run(["esphome", "config", str(self.folder / esp32_ct.YAML_FILE)],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
+            self.assertEqual(result.returncode, 0, result.stdout[-1500:])
+            self.assertIn("9.99", result.stdout)  # the calibration is in what ESPHome builds
+            self.assertIn(f'"{item["form"]}", "local");', result.stdout)
 
 
 class Folder(unittest.TestCase):

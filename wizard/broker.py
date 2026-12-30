@@ -1,8 +1,8 @@
 """The local test: a Mosquitto on this computer, what the board publishes on it, and FLEX+'s part
 of the conversation.
 
-The rules the messages are checked against are the basics of spec/common-rules.md. The full list is
-spec/conformance-checklist.md.
+The messages are checked against spec/common-rules.md as FLEX+ checks them: what FLEX+ would
+reject is a problem here. The full list is spec/conformance-checklist.md.
 """
 
 import json
@@ -12,6 +12,7 @@ import socket
 import tempfile
 import threading
 import time
+import unicodedata
 from pathlib import Path
 
 from workspace import UserError
@@ -38,6 +39,25 @@ TOPICS = {"telemetry": (1, False), "state": (1, True), "live": (0, False), "info
 CHANNEL_KEY = re.compile(r"(?:power_w|energy_import_wh|energy_export_wh|voltage_v|current_a|power_factor|name)_(?!l[123]$)([a-z][a-z0-9]{0,7})")
 
 
+QUANTITIES = ("power_w", "energy_import_wh", "energy_export_wh")
+# What a report without channels may hold besides "v" and "ts": the totals, and the same per phase.
+TELEMETRY_KEYS = {*QUANTITIES, *(f"{quantity}_l{phase}" for quantity in QUANTITIES for phase in (1, 2, 3))}
+REPORT_CHANNEL = re.compile(r"(?:power_w|energy_import_wh|energy_export_wh)_(?!l[123]$)([a-z][a-z0-9]{0,7})")
+INFO_NAME = re.compile(r"name_(?!l[123]$)([a-z][a-z0-9]{0,7})")
+MAX_CHANNELS = 16
+TEXT_MAX = 32
+
+
+def named(keys):
+    return ", ".join(f'"{key}"' for key in keys)
+
+
+def short_text(value):
+    """Text of 1 to 32 characters without control characters, as FLEX+ takes a model or a name."""
+    return (isinstance(value, str) and 1 <= len(value) <= TEXT_MAX
+            and not any(unicodedata.category(character) == "Cc" for character in value))
+
+
 def channels(message):
     """The channel keys a message carries, in the order they come."""
     found = []
@@ -61,9 +81,10 @@ def number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def check_message(device_id, topic, qos, retain, payload, own=()):
+def check_message(device_id, topic, qos, retain, payload, own=(), declared=None):
     """What is wrong with a message the board published, as short sentences. None is right. own:
-    the topics under the device's id that its firmware uses by itself, which FLEX+ lets pass."""
+    the topics under the device's id that its firmware uses by itself, which FLEX+ lets pass.
+    declared: the channel keys of the board's last info message, or None when it has sent none."""
     problems = []
     if topic in [f"{device_id}/{name}" for name in own]:
         return problems
@@ -87,14 +108,39 @@ def check_message(device_id, topic, qos, retain, payload, own=()):
     if not integer(message.get("ts")) and not unsynced:
         problems.append('"ts" has to be a whole number.')
     if kind == "info":
+        unknown = [key for key in message if key not in ("v", "ts", "model", "fw") and not INFO_NAME.fullmatch(key)]
+        if unknown:
+            problems.append(f"{named(unknown)}: an info message holds only v, ts, model, fw and a name_ key per channel, whose key is 1 to 8 "
+                            "lower-case letters and digits, starts with a letter and is never l1, l2 or l3. FLEX+ rejects the whole message.")
         for key, value in message.items():
-            if (key in ("model", "fw") or key.startswith("name_")) and not (isinstance(value, str) and 1 <= len(value) <= 32):
-                problems.append(f'"{key}" has to be text of 1 to 32 characters.')
+            if (key in ("model", "fw") or INFO_NAME.fullmatch(key)) and not short_text(value):
+                problems.append(f'"{key}" has to be text of 1 to {TEXT_MAX} characters, without control characters.')
+        if len([key for key in message if INFO_NAME.fullmatch(key)]) > MAX_CHANNELS:
+            problems.append(f"It names more than {MAX_CHANNELS} channels.")
         return problems
     # A device with channels reports each under its own keys, and no total: FLEX+ adds nothing up.
-    suffixes = [f"_{key}" for key in channels(message)] or [""]
-    if suffixes != [""] and any(key in message for key in ("power_w", "energy_import_wh", "energy_export_wh")):
-        problems.append("A message with channels may not carry a total as well.")
+    carried = [match.group(1) for match in map(REPORT_CHANNEL.fullmatch, message) if match] if kind == "telemetry" else channels(message)
+    suffixes = [f"_{key}" for key in dict.fromkeys(carried)] or [""]
+    if kind == "telemetry" and suffixes != [""]:
+        others = [key for key in message if key not in ("v", "ts") and not REPORT_CHANNEL.fullmatch(key)]
+        if others:
+            problems.append(f"{named(others)} beside channel keys: a report with channels holds only channel keys, so no total and no phase.")
+        undeclared = [key for key in dict.fromkeys(carried) if key not in (declared or ())]
+        if declared is None:
+            problems.append("The board has sent no info message, so FLEX+ knows none of these channels and rejects the report.")
+        elif undeclared:
+            problems.append(f"It reports {named(undeclared)}, which the board's last info message does not declare. FLEX+ rejects the whole report.")
+    elif kind == "telemetry":
+        unknown = [key for key in message if key not in ("v", "ts") and key not in TELEMETRY_KEYS]
+        if unknown:
+            problems.append(f"{named(unknown)}: not a key the profile has for a meter. FLEX+ rejects the whole report.")
+        for phase in (1, 2, 3):
+            if f"power_w_l{phase}" in message and any(message.get(f"{counter}_l{phase}") is None for counter in QUANTITIES[1:]):
+                problems.append(f"The power of L{phase} comes without its two counters.")
+    elif kind == "live" and suffixes != [""]:
+        others = [key for key in message if key == "power_w" or re.search(r"_l[123]$", key)]
+        if others:
+            problems.append(f"{named(others)} beside channel keys: a live message with channels holds no total and no phase.")
     for suffix in suffixes:
         if kind == "telemetry":
             for key in (f"energy_import_wh{suffix}", f"energy_export_wh{suffix}"):
@@ -149,7 +195,7 @@ class LocalBroker:
         self.runner, self.jobs = runner, jobs
         self.lock = threading.RLock()
         self.device_id, self.broker, self.listener, self.folder = None, None, None, None
-        self.on_result, self.own = None, ()
+        self.on_result, self.own, self.wants_info = None, (), False
         self.reset()
 
     def reset(self):
@@ -157,11 +203,15 @@ class LocalBroker:
         self.asked, self.count = {}, 0
         self.reports, self.power, self.live, self.reduced, self.rules_held = 0, False, None, False, False
         self.clock, self.progress = None, 0  # whether the board knows the time; when a report was last due
+        # The channels of the last info message FLEX+ would take, None without one; and whether one
+        # followed the answer to the interval, the only one FLEX+ is sure to get.
+        self.declared, self.info_after = None, False
 
     def running(self):
         return bool(self.broker and self.broker.state == "running" and not self.broker.wanted)
 
-    def start(self, device_id, on_result=None, own=()):
+    def start(self, device_id, on_result=None, own=(), wants_info=False):
+        """wants_info: the device has channels, so FLEX+ needs its info message."""
         with self.lock:
             if self.running():
                 if self.device_id == device_id:
@@ -172,7 +222,7 @@ class LocalBroker:
                 hint = " If Homebrew started it: brew services stop mosquitto" if "mosquitto" in owner else ""
                 raise UserError(f"Port {PORT} is taken by {owner}. Stop it, then start the broker again.{hint}", status=409)
             self.reset()
-            self.device_id, self.on_result, self.own = device_id, on_result, own
+            self.device_id, self.on_result, self.own, self.wants_info = device_id, on_result, own, wants_info
             self.folder = Path(tempfile.mkdtemp(prefix="flexplus-broker-"))
             config = self.folder / "local-broker.conf"
             # Without these two lines Mosquitto 2 takes connections from this computer only.
@@ -223,7 +273,7 @@ class LocalBroker:
     def receive(self, topic, qos, retain, payload):
         with self.lock:
             command = topic == f"{self.device_id}/ems/cmd"
-            problems = [] if command else check_message(self.device_id, topic, qos, retain, payload, self.own)
+            problems = [] if command else check_message(self.device_id, topic, qos, retain, payload, self.own, self.declared)
             self.messages.append({
                 "time": time.strftime("%H:%M:%S"),
                 "topic": topic,
@@ -241,13 +291,16 @@ class LocalBroker:
             except ValueError:
                 return
             if isinstance(message, dict):
-                self._read(topic.rsplit("/", 1)[-1], message)
+                self._read(topic.rsplit("/", 1)[-1], message, problems)
             result = self.result()
         if result["passed"] and self.on_result:
             self.on_result(self.device_id)
 
-    def _read(self, kind, message):
-        if kind == "state":
+    def _read(self, kind, message, problems=()):
+        if kind == "info" and not problems:  # the newest one FLEX+ takes is the one that counts
+            self.declared = channels(message)
+            self.info_after = self.info_after or self._answered("interval", "config")
+        elif kind == "state":
             self.reduced = message.get("reduced") is True
             self.clock = message.get("ts") is not None
             for name, asked in self.asked.items():
@@ -274,6 +327,9 @@ class LocalBroker:
                 if not asked["answer"] and not (name == "live" and self.live) and now - asked["at"] > ANSWER_SECONDS]
         if self._answered("interval", "config") and not (self.reports >= 2 and self.power) and now - self.progress > REPORT_SECONDS:
             late.append("reports")
+        asked = self.asked.get("interval")
+        if self.wants_info and self._answered("interval", "config") and not self.info_after and now - asked["at"] > ANSWER_SECONDS:
+            late.append("info")
         return late
 
     def result(self):
@@ -290,9 +346,10 @@ class LocalBroker:
                 "reduced": self.reduced,
                 "late": self.late(),
                 "clock": self.clock,
+                "info": {"wanted": self.wants_info, "heard": self.declared is not None, "after_interval": self.info_after},
                 "problems": sum(bool(message["problems"]) for message in self.messages),
                 "heard": any(message["from"] == "board" for message in self.messages),
-                "passed": bool(interval and self.reports >= 2 and self.power and self.live),
+                "passed": bool(interval and self.reports >= 2 and self.power and self.live and (self.info_after or not self.wants_info)),
             }
 
     def output(self, since=0):
@@ -332,7 +389,7 @@ class LocalBroker:
             command_id = f"wizard-{name}-{self.count}"
             self.asked[name] = {"id": command_id, "answer": None, "at": time.monotonic()}
             if name == "interval":
-                self.reports, self.power = 0, False
+                self.reports, self.power, self.info_after = 0, False, False
             elif name == "live":
                 self.live = None
         if name == "reduce":

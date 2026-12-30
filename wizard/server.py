@@ -149,6 +149,7 @@ class App:
         job = self.board_job
         return {
             **state,
+            **({"channels": esp32_ct.channel_list(state)} if state["type"] == esp32_ct.TYPE else {}),
             "folder": str(folder),
             "saved": sorted(key for key in saved if key not in ("wifi_ssid", "wifi2_ssid", "local_broker")),
             "wifi_ssid": saved.get("wifi_ssid", ""),
@@ -180,10 +181,8 @@ class App:
                 return () if state["channels"] == before else ("flash", "local", "connected")
             self.update(device_id, choose)
             return self.device(device_id)
-        values = esp32_ct.electrical(data)
-
         def change(state):
-            state.update(values)
+            state.update(esp32_ct.electrical(data, state))
             state["done"]["electrical"] = True
             if state["done"].get("network"):  # before step 4 there is nothing to write it with
                 return STALE if esp32_ct.write_yaml(self.workspace.folder(device_id), state) else ()
@@ -234,7 +233,7 @@ class App:
             if connection:
                 def change(state):
                     state["connection"] = connection
-                    updated = esp32_ct.update_profile(folder)
+                    updated = esp32_ct.update_files(folder)
                     if esp32_ct.write_yaml(folder, state) and connection == "local":
                         return ("config", "flash", "connected")  # it was set for FLEX+
                     return ("flash", "local", "connected") if updated else ()
@@ -375,7 +374,8 @@ class App:
             # The address is built into the firmware, or set on the Shelly, so another one means doing that again.
             if self.kind(device_id).write_secrets(folder, {"local_broker": address}):
                 self.update(device_id, lambda state: ("flash",))
-        self.broker.start(device_id, on_result=lambda name: self.local_passed(name), own=self.kind(device_id).OWN_TOPICS)
+        self.broker.start(device_id, on_result=lambda name: self.local_passed(name), own=self.kind(device_id).OWN_TOPICS,
+                          wants_info=bool(self.device(device_id)["channels"]))
         return self.device(device_id)
 
     def local_passed(self, device_id):
