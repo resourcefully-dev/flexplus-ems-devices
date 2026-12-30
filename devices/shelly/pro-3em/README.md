@@ -5,11 +5,16 @@ reports to FLEX+ and, with the add-on, a relay that FLEX+ may switch. Everything
 meter's own web interface and in the FLEX+ app. No Shelly smartphone app and no Shelly Cloud
 account is involved.
 
+The same two scripts also run on a Shelly Pro EM-50 and on the Shellys that are a switch with a
+meter, such as a Plus 1PM or a Plus 2PM. What differs for those is in
+[Other Shellys](#other-shellys). The [setup wizard](../../../wizard/README.md#a-shelly) does
+all of this manual for any of them, from the Shelly's own hotspot to FLEX+.
+
 Two scripts in this folder do the work, and they run on the meter itself:
 
 | Script | What it does |
 |---|---|
-| [`meter.js`](meter.js) | Speaks the [FLEX+ MQTT profile](../../../spec/README.md), version 1. It reads the meter's counters and reports them on a fixed clock, serves the live view, and drives the add-on's relay within the limits FLEX+ sends and the ceilings the script holds itself |
+| [`meter.js`](meter.js) | Speaks the [FLEX+ MQTT profile](../../../spec/README.md), version 1. It finds out at start what the device meters with, reads its counters and reports them on a fixed clock, serves the live view, and drives a relay within the limits FLEX+ sends and the ceilings the script holds itself |
 | [`watchdog.js`](watchdog.js) | Checks every minute that the meter script still runs, starts it again when it does not, and tells FLEX+ that it did |
 
 ## What you need
@@ -118,12 +123,14 @@ off.
 
 ## 5. Register the meter in FLEX+
 
-Follow [Register in FLEX+](../../../docs/register-in-flexplus.md) with these values:
+Follow [Register in FLEX+](../../../docs/register-in-flexplus.md): on the project's **Devices**
+page choose **Add device**, with these values:
 
 | Field | Value for a Pro 3EM |
 |---|---|
-| **Sensor kind** | **FLEX+ MQTT device**. The kind **Shelly EM** issues no certificate; it is for meters the FLEX+ team prepared itself |
+| **Device kind** | **FLEX+ MQTT device** |
 | **Device id** | The meter's device id from step 2, exactly as written |
+| **Display name** | The name people see in FLEX+ |
 | **Reporting interval** | Five minutes, unless you need another |
 | **Device key** | **Certificate signing request**, made on your computer as below. Or **Generate a key** |
 
@@ -135,8 +142,16 @@ openssl req -new -newkey rsa:2048 -nodes -keyout private-key.pem -out device.csr
 ```
 
 Choose `device.csr` in the dialog. You end up with four files: `certificate.pem`,
-`AmazonRootCA1.pem` and `thing.json` from FLEX+, and the `private-key.pem` you just made (or
-downloaded, with a generated key). Keep them in a folder outside any shared drive.
+`AmazonRootCA1.pem` and `thing.json` from FLEX+, one by one or with **Download all as ZIP**, and
+the `private-key.pem` you just made (or downloaded, with a generated key). Keep them in a folder
+outside any shared drive.
+
+Adding the device links it to no asset yet, and raises no alarm while it is silent. You link it
+to its asset in [step 10](#10-restart-and-check), once it reports.
+
+When the meter needs a new certificate later, because its identity was revoked, the key was lost
+or the files leaked, it keeps its device id: on the device's page in FLEX+ choose **Issue
+identity**, and do step 6 again with the new files.
 
 ## 6. Install the certificate
 
@@ -163,7 +178,7 @@ own key-value store, under the key `flexplus_config`, and FLEX+ fills it:
    "Reporting interval stored".
 
 This happens by itself once the meter is connected, in step 10. When you later change the
-interval in the meter's settings in FLEX+, FLEX+ sends the new one the same way.
+interval on the device's page in FLEX+, FLEX+ sends the new one the same way.
 
 ## 8. Set MQTT
 
@@ -227,8 +242,8 @@ Restart the meter from its settings. Then:
 
 1. **On the meter.** `http://<meter address>/rpc/MQTT.GetStatus` says `"connected": true`
    within a minute or two, and both scripts show as running under **Scripts**.
-2. **In FLEX+.** On the asset, under **Sensors**, the meter's **Last seen** shows a time. Its
-   **Last state** reads "No reporting interval set" at first, and "Reporting interval stored"
+2. **In FLEX+.** On the project's **Devices** page, open the meter. **Last seen** shows a time.
+   Its **Last state** reads "No reporting interval set" at first, and "Reporting interval stored"
    once FLEX+ has sent the interval (step 7), usually within a minute.
 3. **The first report** arrives at the next multiple of the reporting interval on the meter's
    clock: :00, :05, :10 and so on for five minutes. It has energy counters and no power yet;
@@ -236,6 +251,10 @@ Restart the meter from its settings. Then:
 4. **The live view.** Choose **Live** on the meter in FLEX+. With a load running, power is
    positive on each phase that carries it. A phase that reads negative while it consumes has
    its current transformer the wrong way round.
+
+5. **Link it to its asset.** Open the asset the meter measures and choose **Add sensor**, the
+   sensor kind **Device of this project**, and the meter. **Alarm when silent for (min)** is set
+   there, and the alarm for a silent meter starts with this link.
 
 [Check it works](../../../docs/check-it-works.md) has the rest, and what each failure looks
 like.
@@ -279,6 +298,52 @@ Once it runs, the meter needs no attention. It helps to know what it does withou
   "Relay switched off outside the script". Do not switch the relay on by hand: the script does
   not count it as a reduction, and none of its limits apply.
 
+## Other Shellys
+
+The meter script finds out at start what the device meters with, from the components it has and
+never from its model name. The first row of this table that holds decides:
+
+| The device has | For example | It reports | To reduce, the relay goes |
+|---|---|---|---|
+| `em:0` | A Pro 3EM on its three-phase profile | One meter: a total and the phases L1 to L3, as this manual describes | On |
+| `em1:0` and up, 16 at most | A Pro EM-50 | A [channel](../../../spec/common-rules.md#channels) per meter input | On |
+| `switch:0` and up that meter energy, 16 at most | A Plus 1PM, a Plus 2PM | A channel per switch | **Off** |
+
+On a device with none of these the script stops, with `flexplus: no meter` in its log.
+
+**Channels.** The last two kinds measure circuits that have nothing to do with each other, so
+each is a channel of its own: component 0 is channel `c1`, component 1 is `c2`, and so on. Each
+channel has its own counters and power, and the device sends no total. What differs from the
+Pro 3EM:
+
+- **The info message.** These devices tell FLEX+ what they are on `<thing>/ems/info`: the model,
+  the firmware version, and a name per channel. The name is the one the input or the switch has
+  on the Shelly itself, cut to 32 characters, or `switch 0`, `em1 1` and so on for one without a
+  name. So name them on the Shelly before you connect it. The script sends the message after
+  its start states, after every reconnect, and right after it answers a reporting interval; a
+  name you change later reaches FLEX+ at the next of those moments. A Pro 3EM sends none.
+- **A channel that cannot be read is left out** of a report, and the others go on. A switch
+  whose firmware gives no counter for returned energy reports nothing: update its firmware.
+- **In FLEX+**, register the device as in step 5, with the device kind **FLEX+ MQTT device**:
+  that is the kind FLEX+ takes channels from. Once the device is connected and has answered its
+  interval, its page lists the channels by name under **Channels**. Link each to the asset
+  whose circuit it measures, with **Link to an asset** there, or with **Add sensor** on the
+  asset. Until the channels show, **Add sensor** offers the device whole; wait for them.
+
+**A switch with a meter reduces by switching off.** Such a switch carries the load it measures,
+so the script reduces by switching the relay **off**, and releases by switching it **on**, at
+every start too. It also switches the relay on when it takes its constraints while nothing is
+reduced, because a relay that is off leaves the load without power. Everything this manual says
+about the relay under [What the meter does on its own](#what-the-meter-does-on-its-own) reads
+the other way round for such a device: "off" there is "on" here.
+
+**The switch id.** Link the relay as in step 11, with the id of the switch FLEX+ should steer:
+0 for the first, 1 for the second of a Plus 2PM. FLEX+ steers one switch of a device, and
+meters all of them.
+
+**The other steps** are the ones of this manual: the certificate, MQTT and the scripts are set
+the same way. Step 4, the Switch add-on, is for the Pro 3EM only.
+
 ## Updating the scripts
 
 When this folder has a newer `meter.js` or `watchdog.js`:
@@ -302,7 +367,9 @@ power, as after any start.
 | A script stops right after it starts, and its log says "no MQTT topic prefix" | MQTT is not configured, or the prefix is empty. Do step 8, then start the script |
 | `MQTT.GetStatus` stays `"connected": false` | The connection is refused. Check the server, the client id, the three files of step 6 and port 8883 on the network; see [the certificate is refused](../../../docs/check-it-works.md#the-certificate-is-refused) |
 | The meter connects and drops again every few seconds | MQTT control is on (step 8), the prefix is not the device id, or a second device uses the same certificate |
-| Last state in FLEX+ stays "No reporting interval set" | FLEX+ sends the interval by itself when the meter says this, so give it a few minutes. If it stays, open the meter's settings in FLEX+ and choose **Send interval again** |
+| Last state in FLEX+ stays "No reporting interval set" | FLEX+ sends the interval by itself when the meter says this, so give it a few minutes. If it stays, open the meter's page in FLEX+ and choose **Send interval again** |
+| A Shelly with channels: **Last seen** moves, and its channels show nothing | FLEX+ rejects the reports, because the newest info message it has does not declare those channels. Choose **Send interval again** on the device's page: the script sends its info message right after it answers |
+| A script stops right after it starts, and its log says `flexplus: no meter` | The device has none of the components the script reads: see [Other Shellys](#other-shellys) |
 | Last state: "No constraints on device" | Normal until the meter is linked as an actuator (step 11) |
 | FLEX+ shows the constraints as refused, naming the switch id | The meter has no switch with that id. With the add-on it is 100; check step 4 |
 | Last state: "Restarted by the watchdog" | The meter script had stopped and the watchdog started it again, which switches the relay off. Once is no concern. When it keeps happening, update the firmware and the scripts |
