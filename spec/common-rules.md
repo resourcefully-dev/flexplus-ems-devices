@@ -1,6 +1,6 @@
 # Common rules
 
-> Part of [the FLEX+ MQTT profile, version 1](README.md). This chapter holds for every device: identity and connection, topics, telemetry, the live view, the commands every device takes, state messages and error reports, and how the profile maps onto S2. The switch is in [Meters and switches](meters-and-switches.md), a battery in [Storage devices](storage-devices.md).
+> Part of [the FLEX+ MQTT profile, version 1](README.md). This chapter holds for every device: identity and connection, topics, telemetry and its channel form, the info message, the live view, the commands every device takes, state messages and error reports, and how the profile maps onto S2. The switch is in [Meters and switches](meters-and-switches.md), a battery in [Storage devices](storage-devices.md).
 
 ## Terms
 
@@ -12,6 +12,8 @@
 | Device clock | The device's own clock in whole unix seconds (UTC). Every time in a message the device sends is read from it |
 | Synced | The device has set its clock from a time source (NTP, for example) since it started, and keeps it within a few seconds of UTC. A device that cannot tell is never synced |
 | Reporting interval | Seconds between two telemetry reports, set by FLEX+ with a `config` command |
+| Channel | One circuit of a meter that measures several, reported with its own counters and named by the device; see [Channels](#channels). A storage device has none |
+| Channel key | The short name a channel has in every key that carries it, `c1` or `hp` for example; see [Channel keys](#channel-keys) |
 | Reduced | The switch is in the position that takes the switched load off, because FLEX+ asked for it. Which electrical position that is (relay open or closed) depends on the wiring and is the vendor's to know. "Released" is the other position, the one the load runs in normally |
 | Reduction | The time from the reduce that put the switch into reduced until it is released |
 | Relay rules | Five whole numbers that bound what FLEX+ may do with the switch; see [Relay rules and ceilings](meters-and-switches.md#relay-rules-and-ceilings) |
@@ -35,12 +37,16 @@ staff can issue it too. The result is the device's bundle, these files:
 | `certificate.pem` | The device certificate, PEM |
 | `private-key.pem` | The device's private key, PEM. With a certificate signing request (CSR), the key the device or the flashing machine made, which never leaves it. With a generated key, the key FLEX+ shows or returns once; nobody can show it again ([Receiving and keeping the bundle](#receiving-and-keeping-the-bundle)) |
 | `AmazonRootCA1.pem` | Amazon Root CA 1, which signs the broker's server certificate |
-| `thing.json` | `thing_name`, `environment`, `endpoint` (the broker host, `<id>-ats.iot.<region>.amazonaws.com`), `certificate_id`, and `topics` with the device's `telemetry`, `state` and `command` topics |
+| `thing.json` | `thing_name`, `environment`, `endpoint` (the broker host, `<id>-ats.iot.<region>.amazonaws.com`), `certificate_id`, and `topics` with the device's `telemetry`, `state`, `command` and `info` topics |
 
 One identity is one device in one FLEX+ environment (a test bench, or production). A device
-moved to another environment needs an identity issued in that environment. Never put one
-identity on two devices: they share one client id, and the broker keeps one connection per
-client id.
+moved to another environment needs an identity issued in that environment, and a thing name
+stays with the environment that first issued for it: FLEX+ refuses to issue for a thing name
+that belongs to another environment. It also refuses one that still has an active certificate,
+so a thing name never has two certificates a device could connect with. FLEX+ also reserves a
+few thing names for its own MQTT clients and refuses those. Any of these refusals is answered by
+registering the device under another thing name. Never put one identity on two devices: they
+share one client id, and the broker keeps one connection per client id.
 
 The device connects like this.
 
@@ -56,32 +62,40 @@ The device connects like this.
 
 When a second connection uses the same client id, IoT Core closes the first. When the device
 loses its connection it reconnects on its own, and when it has reconnected it subscribes to its
-command topic again and republishes its last state (see [State messages](#state-messages)).
+command topic again, republishes its last state (see [State messages](#state-messages)) and
+then, if it sends info messages, publishes its info ([The info message](#the-info-message)).
 
 What the device policy allows, and what IoT Core does otherwise:
 
 | The device | Allowed | Otherwise |
 |---|---|---|
 | Publishes | On topics under `<thing>/` only, and never on `<thing>/ems/cmd` | IoT Core disconnects the device |
-| Publishes with the MQTT retain flag | On `<thing>/ems/state` only | IoT Core disconnects the device |
+| Publishes with the MQTT retain flag | On `<thing>/ems/state` only, so never on the info topic | IoT Core disconnects the device |
 | Subscribes | To `<thing>/ems/cmd`, written out in full, with no wildcard | IoT Core refuses the subscription |
 
-FLEX+ can deactivate a certificate. From then on IoT Core refuses the device's connection, and
-only a new identity brings it back.
+FLEX+ can deactivate a certificate: a person revokes the device's identity in FLEX+'s app, with
+**Revoke identity** on the device's page. From then on IoT Core refuses the device's connection.
+The device stays registered, with its readings and its links, and a new certificate brings it
+back: **Issue identity** on the same page issues one for the same thing name, with a new bundle.
+The device keeps its MQTT client id and its topics.
 
-Until the device is registered in FLEX+, FLEX+ drops whatever it sends. A device may connect and
-publish before that; nothing is stored. Registering and issuing are one step: a person adds the
-device as a sensor of the kind "FLEX+ MQTT device", which registers it, issues its identity and
-sends it a `config`. A device with a switch is then linked as an actuator, which sends it its
-`rules`. Typing a new thing name straight into the actuator dialog registers a device of another
-kind, not a profile device, so the sensor always comes first.
+Until the device is registered in FLEX+, FLEX+ drops whatever it sends, an info message
+included. A device may connect and publish before that; nothing is stored. Registering and
+issuing are one step: on the **Devices** page of a project a person chooses **Add device** and
+the device kind "FLEX+ MQTT device", which registers the device, issues its identity and sends
+it a `config`. The device measures no asset yet. Linking is a second step: **Add sensor** on an
+asset picks a registered device, or one channel of a meter that reports
+[channels](#channels), and sets the silence alarm. A device with a switch is then linked as an
+actuator, which sends it its `rules`. Typing a new thing name straight into the actuator dialog
+registers a device of another kind, not a profile device, so the device is always registered
+first.
 
 ## Receiving and keeping the bundle
 
 Whoever holds a device's private key can connect as that device. FLEX+ therefore keeps no
 private key, and sends no credentials by email. The person who issues the identity receives the
-files in FLEX+'s app, as downloads, or in the answer of FLEX+'s API, and passes on what the
-device needs.
+files in FLEX+'s app, as separate downloads or as one ZIP with the files at its root
+(**Download all as ZIP**), or in the answer of FLEX+'s API, and passes on what the device needs.
 
 There are two ways to issue an identity. Pick the one the firmware allows.
 
@@ -95,8 +109,9 @@ There are two ways to issue an identity. Pick the one the firmware allows.
    without saving it and the key is gone.
 
 Either way the bundle is `certificate.pem`, `AmazonRootCA1.pem` and `thing.json`, plus
-`private-key.pem`: the device's own key on the CSR path, the generated one on the other. Over
-the API the same content arrives as one JSON answer; write the files from it.
+`private-key.pem`: the device's own key on the CSR path, the generated one on the other. On the
+CSR path FLEX+ never had the key, so its downloads and its ZIP hold none. Over the API the same
+content arrives as one JSON answer; write the files from it.
 
 The vendor:
 
@@ -108,10 +123,12 @@ The vendor:
 4. Tells FLEX+ at once when a key is lost or may have leaked.
 
 FLEX+ cannot send a key again: on the CSR path it never had it, and a generated key passed
-through once. A lost key and a leaked key get the same answer. FLEX+ deactivates the
-certificate, so the device can no longer connect, and issues a new identity. The new identity
-has a new thing name, which is a new MQTT client id and topic prefix for the device;
-`thing_name` in its `thing.json` holds it. The vendor deletes every copy of the old key.
+through once. A lost key and a leaked key get the same answer, and so does a replaced
+controller. The identity is revoked, so the old certificate can no longer connect, and issued
+again on the same device in FLEX+, with a new CSR or a newly generated key. The new certificate
+is for the same thing name, so the device keeps its MQTT client id, its topics, its readings and
+its links, and only `certificate_id` differs in the new `thing.json`. The vendor installs the
+new certificate and key and deletes every copy of the old key.
 
 ## Topics
 
@@ -119,12 +136,13 @@ has a new thing name, which is a new MQTT client id and topic prefix for the dev
 |---|---|---|---|---|
 | `<thing>/ems/telemetry` | Device to FLEX+ | 1 | No | [Telemetry](#telemetry) |
 | `<thing>/ems/state` | Device to FLEX+ | 1 | Yes | [State messages](#state-messages) |
+| `<thing>/ems/info` | Device to FLEX+ | 1 | No | [The info message](#the-info-message), optional |
 | `<thing>/ems/live` | Device to FLEX+ | 0 | No | [Live view](#live-view), only during a watch |
 | `<thing>/ems/cmd` | FLEX+ to device | 1 | No | [Commands](#commands); the device subscribes at QoS 1 |
 
-`<thing>` is the thing name. FLEX+ reads these three device topics and nothing else: a message
-on any other topic under `<thing>/` is allowed by the policy and ignored. It reads the live
-topic only while someone has the device's live readings open.
+`<thing>` is the thing name. FLEX+ reads the telemetry, state and info topics always, and the
+live topic only while someone has the device's live readings open. It reads no other device
+topic: a message on any other topic under `<thing>/` is allowed by the policy and ignored.
 
 ## Messages in general
 
@@ -152,6 +170,7 @@ as JSON integers, because FLEX+ tells `1` from `1.0`.
 |---|---|
 | `v`, in every message | Rejects the message |
 | `ts` in a telemetry report | Rejects the report |
+| `ts` in an info message | Rejects the message. The device sends an integer or `null` |
 | Each of the five values in a `rules` answer's `rules` object | Records the rules command as refused and the rules as not applied, as for rules that differ from those sent |
 | `ts` in a state message | Accepts it unchecked. The device still sends an integer or `null` |
 | `setpoint_w` in a storage device's state message | Accepts it unchecked. The device still sends an integer or `null` |
@@ -166,6 +185,8 @@ harm on the way in. It does harm on the way out, in the places above.
 
 Every device publishes one report on `<thing>/ems/telemetry` per reporting interval. A storage
 device sends the keys below and the storage keys of [Storage telemetry](storage-devices.md#storage-telemetry).
+A meter that measures several circuits sends the channel form of [Channels](#channels) instead
+of the keys below.
 Power is measured from the grid's side with consumption positive: import (energy flowing into
 the site or load from the grid) is positive, export is negative. For a storage device, charging
 is import and positive, discharging is export and negative. This is the sign the S2 standard
@@ -245,6 +266,64 @@ Whatever the case, the next report counts from this one. The counters are sent a
    read them at would be invented. The averages of that report count from the previous report,
    over the whole gap.
 
+### Channels
+
+A meter that measures several circuits, such as a board with one current clamp per circuit,
+reports each circuit as a channel. Its report then has the channel form: per channel the three
+keys below, and besides `v` and `ts` nothing else.
+
+| Key | Type | Unit | Required | Meaning |
+|---|---|---|---|---|
+| `v` | integer | | yes | `1` |
+| `ts` | integer | unix s | yes | As in any report |
+| `energy_import_wh_<key>` | number | Wh | per channel in the report, never null | Cumulative energy imported on the channel |
+| `energy_export_wh_<key>` | number | Wh | per channel in the report, never null | Cumulative energy exported on the channel |
+| `power_w_<key>` | number or null | W | per channel in the report, null allowed | Average active power on the channel from the previous report to `ts` |
+
+```json
+{"v":1,"ts":1796634300,
+ "energy_import_wh_c1":491120.0,"energy_export_wh_c1":0,"power_w_c1":263.0,
+ "energy_import_wh_c2":123090.0,"energy_export_wh_c2":0,"power_w_c2":55.0}
+```
+
+1. **One form per report.** A channel report carries no totals (`energy_import_wh`,
+   `energy_export_wh`, `power_w` without a suffix) and no phase keys. The device cannot know
+   which circuit lies inside which, so it adds nothing up. A channel has no phases of its own.
+2. **All three keys per channel.** A channel in a report carries its two counters and its
+   average. The counters follow [The counters](#the-counters), each channel's on its own: they
+   only grow, are never reset and are never `null`. The average follows
+   [The averages](#the-averages), computed from that channel's counters and `null` in the same
+   four cases. It is also `null` when the previous report left the channel out.
+3. **A channel that cannot be read is left out.** Its three keys are missing from that report,
+   and the other channels are reported as usual. When no channel can be read, the device sends
+   no report for that interval.
+4. **Declared first.** The device names every channel it reports in its info message
+   ([The info message](#the-info-message)): the channels FLEX+ knows are exactly the
+   `name_<key>` keys of the newest info it received. FLEX+ rejects a report that carries a
+   channel that info does not name, whole.
+5. **One report for all channels**, on the device's one reporting interval. State messages and
+   commands do not change: a meter with channels still has at most one switch.
+6. **Only a meter has channels.** A storage device never sends a channel key.
+
+A meter uses one form. One that reported totals and moves to channels with new firmware keeps
+its earlier readings in FLEX+ under the device as a whole; its channels start empty, and an
+asset the device measured is linked to one of its channels from then on.
+
+#### Channel keys
+
+A channel key is 1 to 8 characters, lower-case letters `a` to `z` and digits, starting with a
+letter: `c1`, `c2`, `hp`. It is never `l1`, `l2` or `l3`, which are the phase suffixes. A device
+has at most 16 channels.
+
+A key belongs to one circuit for the life of the device. FLEX+ keeps a channel's readings under
+its key and cannot see a clamp move:
+
+- a circuit that is renamed keeps its key, and its readings and links in FLEX+ with it;
+- a clamp moved to another circuit gets a key the device has never used before;
+- a key taken out of use is not given to another circuit later;
+- the device keeps each channel's counters with the channel's key, across a restart and a
+  firmware update, so a channel's counters never start again from a lower value.
+
 ### What FLEX+ does with a report
 
 FLEX+ stores each value under its key, at the time `ts` names, not the time it arrived. It drops
@@ -253,9 +332,10 @@ a `null` value without storing it. It rejects the whole message, storing none of
 - `v` is missing or is not the JSON integer `1`;
 - `ts` is missing or not a JSON integer (`1796634000.0` is rejected);
 - a value is neither a number nor `null` (`true` and `"2400"` are not numbers);
-- a key is not in the table above, such as a vendor's own field name or `online`. For a
-  storage device the storage keys of [Storage telemetry](storage-devices.md#storage-telemetry) count as in the
-  table, and for a meter they do not, so a meter's report carrying `soc_pct` is rejected;
+- a key is not in the table above and is not a channel's, such as a vendor's own field name or
+  `online`. For a storage device the storage keys of
+  [Storage telemetry](storage-devices.md#storage-telemetry) count as in the table, and for a
+  meter they do not, so a meter's report carrying `soc_pct` is rejected;
 - it comes from a storage device and breaks a rule of [Storage telemetry](storage-devices.md#storage-telemetry);
 - `power_w`, `energy_import_wh` or `energy_export_wh` is missing;
 - `energy_import_wh` or `energy_export_wh` is `null`;
@@ -263,15 +343,106 @@ a `null` value without storing it. It rejects the whole message, storing none of
   `energy_export_wh_l<n>` is missing or `null`;
 - `ts` lies in a month FLEX+ keeps no readings for, as when the device clock is years off.
 
+A report is a channel report when at least one of its keys is `power_w`, `energy_import_wh` or
+`energy_export_wh` followed by `_` and a [channel key](#channel-keys). FLEX+ rejects a channel
+report whole, storing nothing for any channel, for `v`, `ts`, a value that is not a number or a
+`ts` in a month it keeps no readings for, as above, and when:
+
+- it comes from a device that is not registered as a meter, a storage device for example;
+- it carries any key besides `v`, `ts` and channel keys: a total such as `energy_import_wh`, a
+  phase key such as `power_w_l1`, a key whose suffix is not a channel key, or anything else;
+- it carries a channel that the newest info FLEX+ received from the device does not name;
+- a channel carries one or two of its three keys;
+- a channel's counter is `null`.
+
 Those are all of its checks. A phase counter without its phase power is accepted, and so is a
-report whose averages disagree with its counters: FLEX+ does not recompute them.
+report whose averages disagree with its counters: FLEX+ does not recompute them. A channel left
+out of a report is accepted too.
+
+FLEX+ stores a channel's values as the readings of that channel, which a person links to an
+asset as they would a meter. A channel report gives the device as a whole no readings.
 
 FLEX+ derives whether the device is online from the messages that arrive on its telemetry and
-state topics; live messages do not count. It counts the device as online while one has arrived
-within two reporting intervals. No
+state topics; live messages and info messages do not count, and neither does a message FLEX+
+rejects. It counts the device as online while one has arrived within two reporting intervals. A
+channel is judged on its own: it counts as seen when a report carries it, so a channel left out
+of the reports goes silent while its device stays online. No
 device sends an `online` field, a storage device included; FLEX+ rejects a report that carries
-one. The owner can also set a silence alarm in FLEX+'s app,
-which fires after the number of minutes they choose without a message.
+one. The owner also sets a silence alarm when they link the device, or a channel, to an asset
+in FLEX+'s app. It fires after the number of minutes they choose without a message. The alarm
+starts with the link: a device that is registered and not yet linked has none.
+
+## The info message
+
+A device may tell FLEX+ what it is, and a meter with [channels](#channels) must name them this
+way. It publishes one message on `<thing>/ems/info`, QoS 1, not retained. The message is
+optional for a device without channels: one that never sends it conforms, and FLEX+ then shows
+no model and no firmware version for it.
+
+```json
+{"v":1,"ts":1796634000,"model":"acme-em","fw":"1.4.2"}
+{"v":1,"ts":1796634000,"model":"acme-ct","fw":"2.0.0","name_c1":"Heat pump","name_c2":"Car charger"}
+```
+
+| Key | Type | Required | Meaning |
+|---|---|---|---|
+| `v` | integer | yes | `1` |
+| `ts` | integer or null | yes | The device clock when the message was made, as a JSON integer; `null` while the clock is not synced, as in a state message |
+| `model` | string | no | What the device is, in the vendor's words: 1 to 32 characters, no control characters |
+| `fw` | string | no | The firmware or script version it runs: 1 to 32 characters, no control characters |
+| `name_<key>` | string | one per channel, from a meter with channels; never from any other device | What the channel `<key>` measures: 1 to 32 characters, no control characters. `<key>` is a [channel key](#channel-keys). At most 16 |
+
+An info message carries no other key. It is flat like every other message: the channels are the
+`name_<key>` keys themselves, not a list.
+
+### When the device sends it
+
+1. At start, after its start state messages.
+2. After every reconnect, after the state it republishes.
+3. Right after it answers a [`config`](#config) it carried out, also when the interval did not
+   change. A refused `config` gets no info.
+4. When its content changes: a channel added, removed or renamed, or new firmware.
+
+Rule 3 is there because FLEX+ drops everything a device sends before it is registered, the info
+included, and registering sends a `config`. The answer to that `config` is the first moment
+FLEX+ listens. It also lets the owner ask for the info again from FLEX+'s app, with **Send
+interval again** on the device's page, which sends a `config` with the interval the device
+already has.
+
+The info is not retained. FLEX+ takes each message as it is published and never reads a
+retained copy, and the device policy does not allow the retain flag on this topic.
+
+### What FLEX+ does with an info message
+
+FLEX+ keeps the newest info per device, by the time the broker received it, and shows its
+`model` and `fw` on the device's page. An info without `model` or `fw` leaves the one FLEX+
+holds as it was. For a meter, each `name_<key>` FLEX+ has not seen becomes a channel, and a key
+whose name changed is renamed; the channel keeps its readings and its links through a rename. A
+channel the newest info no longer names keeps its readings and its links, and FLEX+ rejects
+every report that still carries it. The device owns a channel's name: it is changed on the
+device, not in FLEX+.
+
+FLEX+ rejects the whole message, and keeps the info it had, when:
+
+- `v` is missing or is not the JSON integer `1`;
+- `ts` is missing, or is neither a JSON integer nor `null` (`"1796634000"`, `1796634000.5` and
+  `true` are refused);
+- it carries a key that is not in the table above;
+- `model`, `fw` or a channel's name is not a string of 1 to 32 characters, or holds a control
+  character such as a tab or a line break;
+- a `name_<key>` has a `<key>` that is not a channel key: `name_C1`, `name_1a`, `name_l1` and a
+  key of nine characters are refused;
+- it names more than 16 channels;
+- it names a channel and comes from a device that is not registered as a meter. A storage
+  device may send `model` and `fw`.
+
+An info message does not count toward online, and stores no reading.
+
+The trap is a lost info. A channel report is rejected whole when it carries a channel the newest
+info does not name, so a meter whose only info was sent before it was registered, or whose
+newest info left out a channel it still reports, has every report rejected. Its channels then
+show no readings in FLEX+ while the device itself still counts as online on its state
+messages. Rule 3 above prevents the first case, and **Send interval again** repairs both.
 
 ## Live view
 
@@ -322,6 +493,27 @@ cannot read at that moment is left out, never sent as `null`. A device that cann
 Only `power_w` is required, so a meter that reads nothing per phase can still comply. A device
 sends the phase keys its meter can read.
 
+A meter with [channels](#channels) sends the channel form instead:
+
+```json
+{"v": 1, "ts": 1796634992, "power_w_c1": 263.4, "power_w_c2": 55.1, "current_a_c1": 1.21, "current_a_c2": 0.26}
+```
+
+| Key | Type | Unit | Required | Meaning |
+|---|---|---|---|---|
+| `v` | integer | | yes | `1` |
+| `ts` | integer | unix s | yes | As above |
+| `power_w_<key>` | number | W | for at least one channel, never null | Active power now, on the channel |
+| `voltage_v_<key>` | number | V | no | Voltage now, on the channel |
+| `current_a_<key>` | number | A | no | Current now, on the channel |
+| `power_factor_<key>` | number | | no | Power factor now, on the channel, unitless, signed as the meter signs it |
+
+It carries no unsuffixed `power_w`, no phase key and no other key. A channel that sends a
+voltage, current or power factor sends its `power_w_<key>` in the same message. A channel the
+device cannot read at that moment is left out, and a message that would carry no channel's
+power is skipped. One `watch` covers every channel, and the channels are those the device's
+info names.
+
 FLEX+ shows each live message to the person watching and stores none of it. A live message never
 reaches the device's stored readings, its quarter-hour totals or its alarms.
 
@@ -346,7 +538,7 @@ UUID, such as `live-9b2e4f6a-1c3d-4e5f-8a7b-6c5d4e3f2a1b`; the device treats eve
 opaque string and echoes it as it came. `until` and the heartbeat's
 `ts` are whole unix seconds on FLEX+'s clock. FLEX+ never sends a `reduce` for longer than the actuator's
 `max_reduce_minutes`, but the device checks for itself. Likewise FLEX+ never sends a `setpoint`
-above the maximum power the battery was registered with in FLEX+, and the device still checks
+above the maximum setpoint the battery was given in FLEX+ when it was linked to its asset, and the device still checks
 its own maximum ([Storage ceilings](storage-devices.md#storage-ceilings)).
 
 A device handles every message on `<thing>/ems/cmd` in this order.
@@ -390,7 +582,9 @@ before every `reduce` and every `setpoint` for this reason.
   answer `bad_config`. Nothing changes.
 - Otherwise: store the interval so it survives a restart, report from the next multiple of it
   on (with null averages when it changed), and answer `config`. The switch, or a storage
-  device's setpoint, is not touched.
+  device's setpoint, is not touched. A device that sends info messages publishes its info right
+  after the answer, also when the interval is the one it already had
+  ([When the device sends it](#when-the-device-sends-it)).
 
 The commands `rules`, `reduce` and `release` are a meter's and are in
 [Meters and switches](meters-and-switches.md).
@@ -522,7 +716,9 @@ When the device reconnects to the broker, it publishes its last state again, ret
 was. A state it could not publish while disconnected is published then, so FLEX+ learns of a
 release, or a return to own control, the device made during an outage. This is a must: without
 it FLEX+ keeps a reduction or a setpoint open that the device has ended. The last state is the last one other than a `device_error`: an error
-report says what happened once, and is never the state a reconnect republishes.
+report says what happened once, and is never the state a reconnect republishes. A device that
+sends info messages publishes its info after the republished state
+([When the device sends it](#when-the-device-sends-it)).
 
 ### Error reports
 
@@ -560,7 +756,7 @@ control, with the state of charge as its fill level; `FRBC.Instruction` is the c
 
 | Profile | Modelled on | Where the profile differs |
 |---|---|---|
-| Telemetry | `PowerMeasurement`: `measurement_timestamp`, and `values` as `PowerValue`s with `commodity_quantity` `ELECTRIC.POWER.L1` to `L3` for the phases | S2 measures power at an instant. The profile's power is the average over the interval, and the profile carries energy counters, which no S2 message has. Reports come on a fixed clock, not on change |
+| Telemetry | `PowerMeasurement`: `measurement_timestamp`, and `values` as `PowerValue`s with `commodity_quantity` `ELECTRIC.POWER.L1` to `L3` for the phases | S2 measures power at an instant. The profile's power is the average over the interval, and the profile carries energy counters, which no S2 message has. Reports come on a fixed clock, not on change. A meter's channels have no S2 counterpart: a `PowerMeasurement` is one resource's power, and S2 names phases, not circuits, so each channel would be a `PowerMeasurement` of a resource manager of its own |
 | `reduce`, `release` | `OMBC.Instruction`, whose `operation_mode_id` names the reduced or the released mode | The profile carries out a command at once; S2 has an `execution_time`. A `reduce` carries an end, `until`, where an S2 instruction has a start and no end. S2 also requires `operation_mode_factor` and `abnormal_condition` on every instruction; with two on/off modes the profile needs neither |
 | `reduced` in a state message | `OMBC.Status`, `active_operation_mode_id` | Two modes only, as a boolean |
 | A state message answering a command | `ReceptionStatus` (`subject_message_id`, `status`) and `InstructionStatusUpdate` (`instruction_id`, `status_type`) | One message does the work of both. A refusal names its cause in `reason`, where S2 has a `status` from `ReceptionStatusValues`, such as `INVALID_CONTENT`, and an optional `diagnostic_label`. The `id` plays the part of `subject_message_id` and `instruction_id` |
@@ -575,4 +771,5 @@ control, with the state of charge as its fill level; `FRBC.Instruction` is the c
 | `watch` and live messages | No S2 message | S2 has no way for the CEM to ask for readings at a set rate for a while. The nearest is `PowerMeasurement`, which an RM sends when it chooses. Live values are instantaneous, as S2's power is |
 | `device_error` | No S2 message | The nearest is the `diagnostic_label` of a `ReceptionStatus`, but that answers a message the device received, and an error report answers none |
 | `v` | `Handshake`, `supported_protocol_versions` | Per message, not per session |
-| The thing name and certificate | `ResourceManagerDetails` (`resource_id`, `manufacturer`, `model`) | The profile has no details message; identity is the certificate FLEX+ issued |
+| The thing name and certificate | `ResourceManagerDetails` (`resource_id`) | Identity is the certificate FLEX+ issued, not something the device declares |
+| `model` and `fw` in the info message | `ResourceManagerDetails` (`model`, `firmware_version`) | The nearest the profile has to a details message. It is optional and carries only these two and the channel names: no `manufacturer`, no roles and no control types, since the kind of device is set when it is registered in FLEX+ |

@@ -3,10 +3,12 @@
 > Part of [the FLEX+ MQTT profile, version 1](README.md). This chapter is a storage device's, a battery for example. It builds on [Common rules](common-rules.md).
 
 A storage device is a battery, or another store of electrical energy, that meters its own power
-where it connects to the site. FLEX+ registers it as a battery, never as a meter: a person adds
-it in FLEX+'s app as a sensor of a battery, together with the most power FLEX+ may ask of it,
-which registers it, issues its identity and sends it a `config` as for a meter. FLEX+ stores its
-readings as the battery's and does not add them to the hub's quarter-hour totals, which come
+where it connects to the site. FLEX+ registers it as a battery, never as a meter: on the
+**Devices** page of a project a person chooses **Add device** and the device kind "FLEX+ MQTT
+battery", which registers it, issues its identity and sends it a `config` as for a meter. The
+most power FLEX+ may ask of it, **Maximum setpoint (kW)**, is given afterwards, when the person
+links it to a battery asset with **Add sensor**, together with the silence alarm. FLEX+ stores
+its readings as the battery's and does not add them to the hub's quarter-hour totals, which come
 from meters.
 
 A storage device has no switch and is never linked as an actuator. FLEX+ sends it `config`,
@@ -18,7 +20,10 @@ except how it is registered, which the first paragraph of this chapter says,
 [Receiving and keeping the bundle](common-rules.md#receiving-and-keeping-the-bundle), [Topics](common-rules.md#topics),
 [Messages in general](common-rules.md#messages-in-general), [Telemetry](common-rules.md#telemetry), [Live view](common-rules.md#live-view),
 the commands [`heartbeat`](common-rules.md#heartbeat), [`config`](common-rules.md#config) and [`watch`](common-rules.md#watch),
-[State messages](common-rules.md#state-messages) and [Error reports](common-rules.md#error-reports). For a storage device
+[State messages](common-rules.md#state-messages) and [Error reports](common-rules.md#error-reports).
+[The info message](common-rules.md#the-info-message) holds too, with `model` and `fw` only: a
+storage device has no [channels](common-rules.md#channels), sends no channel key in a report or
+a live message and no `name_<key>` in its info. For a storage device
 this chapter takes the place of [Relay rules and ceilings](meters-and-switches.md#relay-rules-and-ceilings),
 [`rules`](meters-and-switches.md#rules), [`reduce`](meters-and-switches.md#reduce), [`release`](meters-and-switches.md#release), [Fallback](meters-and-switches.md#fallback),
 [When the clock is not synced](meters-and-switches.md#when-the-clock-is-not-synced),
@@ -116,8 +121,8 @@ limit.
 | Maximum discharge power | The device's own, in W, as a positive number | Refuse a setpoint whose `power_w` is below minus it |
 
 The two maximums are the most the device can charge or discharge, as it holds them in its own
-settings. FLEX+ does not know them; the maximum a person registers in FLEX+ only bounds what
-FLEX+ sends.
+settings. FLEX+ does not know them; the maximum setpoint a person gives in FLEX+ when linking
+the battery only bounds what FLEX+ sends.
 
 At its state-of-charge limits the device holds 0 W and keeps the setpoint. While it follows a
 setpoint with a positive `power_w` and is full, or one with a negative `power_w` and is empty,
@@ -146,7 +151,7 @@ rule" means: stop following the setpoint, run under its own control, and publish
 4. **Start.** Every start of the device, a power cut and a firmware restart included, leaves it
    under its own control. A setpoint is not stored across a restart. The device publishes
    `boot`, and `no_config` as well if it holds no valid interval, both with
-   `"setpoint_w": null`.
+   `"setpoint_w": null`. Its info message, if it sends one, follows them.
 5. **Left locally.** While following a setpoint, when the device leaves it by anything other
    than this profile, by the vendor's own app or a local control for example, it goes on under
    its own control and publishes `local_override`.
@@ -200,11 +205,13 @@ At start the device:
 2. reads its stored interval; when it is valid, reports on its multiples once the clock is
    synced; when there is none or it is not one of the ten allowed values, publishes `no_config`
    and reports nothing until a `config` arrives;
-3. holds no heartbeat time, so it refuses every `setpoint` with `no_heartbeat` until a heartbeat
+3. publishes its info message, if it sends one, after those state messages;
+4. holds no heartbeat time, so it refuses every `setpoint` with `no_heartbeat` until a heartbeat
    arrives.
 
-A storage device fresh from the vendor therefore publishes `boot` and `no_config`. When FLEX+
-registers it, FLEX+ sends a `config`.
+A storage device fresh from the vendor therefore publishes `boot` and `no_config`, and then its
+info if it sends one. When FLEX+ registers it, FLEX+ sends a `config`, and the device's info
+follows its answer.
 
 ## `rules`, `reduce` and `release` on a storage device
 
@@ -217,22 +224,27 @@ so with the clock synced or not. A storage device never sends `no_rules`, `rules
 ## Worked example
 
 A battery, thing name `acme-bat-0007`, reporting every 300 seconds, with 10000 Wh usable and
-its own maximums of 5000 W charging and 5000 W discharging. It was registered in FLEX+ with a
-maximum of 6 kW. All times are on 2026-12-07, UTC; topics are as in the meter's example, under
-`acme-bat-0007/`.
+its own maximums of 5000 W charging and 5000 W discharging. Once registered it is linked to its
+battery asset in FLEX+ with a maximum setpoint of 6 kW. All times are on 2026-12-07, UTC; topics
+are as in the meter's example, under `acme-bat-0007/`.
 
-**09:58:10, the device starts fresh,** under its own control, with no interval.
+**09:58:10, the device starts fresh,** under its own control, with no interval. This vendor's
+firmware sends an info message, which follows the state messages. Nobody has registered the
+device yet, so FLEX+ drops all three.
 
 ```json
 {"v":1,"setpoint_w":null,"reason":"boot","ts":1796637490}
 {"v":1,"setpoint_w":null,"reason":"no_config","ts":1796637490}
+{"v":1,"ts":1796637490,"model":"acme-bat-10","fw":"3.1.0"}
 ```
 
-**09:59:00, FLEX+ registers it** and sends the interval.
+**09:59:00, a person registers it in FLEX+,** which sends the interval. The info after the
+answer is the one FLEX+ keeps. The person then links the battery to its asset.
 
 ```json
 {"type":"config","id":"2c7e9a4b-6d1f-4b3a-8e5c-1f2a3b4c5d6e","report_interval_seconds":300}
 {"v":1,"setpoint_w":null,"reason":"config","ts":1796637540,"id":"2c7e9a4b-6d1f-4b3a-8e5c-1f2a3b4c5d6e"}
+{"v":1,"ts":1796637540,"model":"acme-bat-10","fw":"3.1.0"}
 ```
 
 **10:00:00, the first report.** Its own control keeps it idle; `power_w` is null as in any first
@@ -282,7 +294,7 @@ The device's 5-second check returns it to its own control at 10:14:04, well befo
 ```
 
 **10:20:00, FLEX+ is back** and a person asks to discharge at 6000 W until 10:50:00. FLEX+
-allows it, within the 6 kW it was registered with, but the device's own maximum discharge is
+allows it, within the 6 kW it was linked with, but the device's own maximum discharge is
 5000 W, so the device refuses and stays under its own control.
 
 ```json
