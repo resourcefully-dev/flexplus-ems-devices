@@ -154,6 +154,16 @@ class Walk(Served):
         self.assertEqual(answer["saved"], ["password", "wifi_password"])
         return self.job(answer["job"])
 
+    def test_a_shelly_may_stay_without_a_password(self):
+        device = self.create()
+        self.page.post(f"{device}/electrical", {"names": ["Boiler", "Oven"]})
+        status, answer = self.page.post(f"{device}/network", {"wifi_ssid": "home", "wifi_password": WIFI, "password": ""})
+        self.assertEqual((status, answer.get("saved")), (200, ["wifi_password"]), answer)
+        job = self.job(answer["job"])
+        self.assertEqual(job["state"], "ok", job["lines"])
+        self.assertIn("stays without a password", "\n".join(job["lines"]))
+        self.assertIsNone(self.app.runner.fake.ha1)
+
     def test_whole_way(self):
         device = self.create()
         self.assertEqual(self.page.post(f"{device}/networks")[1], {"networks": ["home", "neighbours"]})
@@ -174,6 +184,9 @@ class Walk(Served):
 
         status, answer = self.page.post(f"{device}/network", {"wifi_ssid": "", "wifi_password": "", "password": "short"})
         self.assertEqual((status, sorted(answer["fields"])), (400, ["password", "wifi_ssid"]))
+        # No password at all is allowed on a Shelly that has none; a network is not optional on the hotspot.
+        status, answer = self.page.post(f"{device}/network", {"wifi_ssid": "", "wifi_password": "", "password": ""})
+        self.assertEqual((status, sorted(answer["fields"])), (400, ["wifi_ssid"]))
         job = self.join(device)
         self.assertEqual(job["state"], "ok", job["lines"])
         log = "\n".join(job["lines"])
@@ -285,8 +298,13 @@ class Checks(unittest.TestCase):
         self.assertEqual(shelly.network({"wifi_ssid": "home", "wifi_password": "password-1", "password": "12345678"}, {}, fresh),
                          {"wifi_ssid": "home", "wifi_password": "password-1", "password": "12345678"})
         with self.assertRaises(UserError) as raised:
-            shelly.network({"wifi_ssid": "home", "wifi_password": "short", "password": ""}, {}, fresh)
+            shelly.network({"wifi_ssid": "home", "wifi_password": "short", "password": "short"}, {}, fresh)
         self.assertEqual(sorted(raised.exception.fields), ["password", "wifi_password"])
+        # A Shelly without a password may stay so; one that has a password needs it filled in.
+        self.assertIsNone(shelly.network({"wifi_ssid": "home", "wifi_password": "password-1", "password": ""}, {}, fresh)["password"])
+        with self.assertRaises(UserError) as raised:
+            shelly.network({"wifi_ssid": "home", "wifi_password": "password-1", "password": ""}, {}, {"hotspot": True, "auth": True})
+        self.assertEqual(sorted(raised.exception.fields), ["password"])
         kept = shelly.network({"wifi_ssid": "home"}, {"wifi_password": "password-1", "password": "12345678"}, fresh)
         self.assertEqual(kept["wifi_password"], "password-1")
 

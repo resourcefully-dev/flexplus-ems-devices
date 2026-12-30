@@ -142,7 +142,8 @@ Shelly measures.
    Shelly whose relay carries the load it measures, a 1PM or a 2PM, is on in normal operation,
    and FLEX+ switches it off to reduce.
 4. **Network and password.** The Wi-Fi the Shelly has to join, and a password for the Shelly's own
-   page. The wizard gives the Shelly both, switches Shelly Cloud, Bluetooth and the hotspot off,
+   page. The password is optional: without one, anyone on the Shelly's network can change it and
+   read its key. The wizard gives the Shelly what you filled in, switches Shelly Cloud, Bluetooth and the hotspot off,
    finds the Shelly on the network, and updates a firmware older than 1.4.2. With the hotspot gone
    your computer returns to its own network by itself.
 5. **Check.** Starts a broker on your computer, names the channels, installs the scripts, points
