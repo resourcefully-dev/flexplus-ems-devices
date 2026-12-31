@@ -66,7 +66,7 @@ release of each is published in one small file, the firmware version manifest:
     https://resourcefully-dev.github.io/flexplus-ems-devices/firmware.json
 
 ```json
-{"v":1,"models":{"esp32-ct":{"fw":"2.1.0","released":"2026-12-31"}}}
+{"v":1,"models":{"esp32-ct":{"fw":"2.1.0","released":"2026-12-31"}},"scripts":{"flexplus-meter":{"version":"1.0.0","released":"2027-01-15"}}}
 ```
 
 | Key | Meaning |
@@ -74,7 +74,9 @@ release of each is published in one small file, the firmware version manifest:
 | `v` | The version of this format, `1`. A change that breaks a reader raises it; a new key does not |
 | `models` | One entry per model with a release. The key is the `model` of the firmware's [info message](spec/common-rules.md#the-info-message), byte for byte |
 | `fw` | The latest released version of that model: the `fw` of its info message, byte for byte |
-| `released` | The day that release was tagged, in UTC, as `YYYY-MM-DD` |
+| `released` | The day that release was tagged, in UTC, as `YYYY-MM-DD`. A script's entry has one too |
+| `scripts` | One entry per Shelly script with a release. The key is the script's name on the device, `flexplus-meter` or `flexplus-watchdog` |
+| `version` | The latest released version of that script |
 
 FLEX+ reads it to tell an owner that a device runs an older firmware than the latest release.
 The file is public, needs no credentials, and its address does not change. It holds model
@@ -85,28 +87,49 @@ has its private key and its Wi-Fi password compiled in and is built per device, 
 |---|---|---|
 | `esp32-ct` | [ESP32 CT clamp sensor](devices/esphome/ct-clamp/README.md) | `FIRMWARE_VERSION` in [`flexplus_profile.h`](devices/esphome/ct-clamp/flexplus_profile.h) |
 
-A model that takes no updates has no entry: no Shelly has one.
+A model that takes no updates has no entry under `models`: no Shelly has one. What runs on a
+Shelly is Shelly's own firmware, and its info message carries that firmware's version, which is
+not released here.
 
-The rules, which the tests of every pull request check with
-`tools/firmware_manifest.py check`:
+### The Shelly scripts
+
+The [Shelly scripts](devices/shelly/pro-3em/README.md) are written and tested in the FLEX+
+repository and copied here byte for byte. A script says its version in one line of its own:
+
+```js
+let SCRIPT_VERSION = "1.0.0";
+```
+
+The line is written in FLEX+, in that exact form, and raised there with every change to the
+script. Here a script follows the same rules as a firmware, below: it is released by a tag,
+`flexplus-meter-v1.0.0` for one, each script under its own. A script changed in FLEX+ has
+reached this repository and its owners once the manifest names its new version. A script
+without the line has no version and no release.
+
+### The rules
+
+The tests of every pull request check these with `tools/firmware_manifest.py check`:
 
 - **A version is `MAJOR.MINOR.PATCH`**, three numbers in digits without leading zeros and
   without a suffix, so two versions are ordered by comparing the numbers from the left: `2.10.0`
   is later than `2.9.0`.
-- **The version is written once**, in the firmware's source, where the firmware takes its `fw`
-  from. The manifest is not a file in this repository: it is made from the release tags when
+- **The version is written once**, in the source: where a firmware takes its `fw` from, and in
+  a script's `SCRIPT_VERSION` line. The manifest is not a file in this repository: it is made from the release tags when
   the site is built, and each tag is checked against the source at its own commit.
-- **A release is the git tag `<model>-v<version>`** on a commit of main, `esp32-ct-v2.1.0` for
-  one. The manifest holds, per model, the highest version with a tag. A commit to main does not
+- **A release is the git tag `<name>-v<version>`** on a commit of main, where the name is the
+  firmware's model or the script's name: `esp32-ct-v2.1.0` for one. The manifest holds, per
+  name, the highest version with a tag. A commit to main does not
   change it, so it never names a version before that version can be built.
-- **Two different firmwares never share a version.** Once a version is released, a change to
-  the firmware's files without a higher version fails the tests. A device that says the
+- **Two different firmwares, or scripts, never share a version.** Once a version is released, a
+  change to the firmware's files, or to the script, without a higher version fails the tests:
+  so does a copy of a script that FLEX+ changed without raising its version. A device that says the
   manifest's `fw` therefore runs the released firmware, and one that says a lower one runs an
   older firmware.
 
-To release a firmware:
+To release a firmware or a script:
 
-1. Raise its version in a pull request, with the change or after it, and merge it.
+1. Raise its version in a pull request, with the change or after it, and merge it. For a
+   script that is the pull request with the copy from FLEX+, which brings the new version.
 2. Tag the merge on main and push the tag:
 
     ```sh
