@@ -1,5 +1,7 @@
 # The setup wizard's unit tests. The oldest Python is the one macOS comes with; on the newer one
 # ESPHome is installed as well, and checks every configuration the wizard can write.
+# The firmware job checks every firmware's version against its release tags, which the firmware
+# version manifest is made from: see "Firmware releases" in the README.
 name: Tests
 
 on:
@@ -30,3 +32,15 @@ jobs:
       - if: matrix.esphome
         run: pip install "esphome>=2026.3"
       - run: python3 -m unittest discover wizard/tests
+
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the release tags
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m unittest discover tools/tests
+      - run: tools/firmware_manifest.py check

@@ -59,7 +59,9 @@ namespace flexplus {
 
 static const char *const TAG = "flexplus";
 
-// What the info message says the board is, and which firmware it runs.
+// What the info message says the board is, and which firmware it runs. The version is
+// MAJOR.MINOR.PATCH and goes up with every change to the firmware; a release is the git tag
+// esp32-ct-v<version>. tools/firmware_manifest.py reads both lines, and CI checks them.
 static const char *const MODEL = "esp32-ct";
 static const char *const FIRMWARE_VERSION = "2.1.0";
 
