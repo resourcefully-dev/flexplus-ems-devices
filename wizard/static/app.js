@@ -701,15 +701,20 @@ function hostChoice(changed) {
 
 // --- 5 Check ---------------------------------------------------------------------------------
 
+// Whether the board is flashed over Wi-Fi, to its name on the network, and not over a USB port.
+const overWifi = () => Boolean(device.wifi_port) && device.port === device.wifi_port;
+
 // The port the board is on: whether it is plugged in now, and a choice when it moved or there are
-// several. It is looked for again every few seconds while the step is open, or at once with the button.
+// several. A board that takes updates over Wi-Fi has its name on the network as one more choice. It is looked for again every few seconds while the step is open, or at once with the button.
 function portChoice(changed) {
   const place = h("div", {});
   let ports = null;
   let drawn = "";
   const draw = () => {
-    const there = ports.includes(device.port);
+    const wifi = overWifi();
+    const there = wifi || ports.includes(device.port);
     const options = ports.map((name) => [name, name]);
+    if (device.wifi_port) options.push([device.wifi_port, `Over Wi-Fi (${device.wifi_port})`]);
     if (!there) options.unshift([device.port, device.port]);
     const choice = select(options, device.port);
     const problem = h("div", {});
@@ -726,23 +731,24 @@ function portChoice(changed) {
       again.textContent = there ? "Still plugged in" : "Not found yet";
       setTimeout(() => (again.textContent = "↻ Look again"), 1500);
     }, { class: "small", "aria-label": "Look for the board again" });
-    const hint = !there ? "Plug the board in over USB. The wizard looks for it every few seconds."
+    const hint = wifi ? "The board has to be on, and on the same network as this computer. Its firmware has to be one flashed with Updates over Wi-Fi."
+      : !there ? "Plug the board in over USB. The wizard looks for it every few seconds."
       : ports.length > 1 ? "This computer has several ports. Choose the one the board is on." : null;
     const box = field("port", "Port of the board", choice, hint);
     const label = box.firstChild;
     const head = h("div", { class: "head" });
     box.insertBefore(head, label);
-    head.append(label, there ? tag("good", "Plugged in") : tag("bad", "Not plugged in"), again);
+    head.append(label, wifi ? tag("", "Over Wi-Fi") : there ? tag("good", "Plugged in") : tag("bad", "Not plugged in"), again);
     place.replaceChildren(box, problem);
   };
   // Draws again only when something changed, so a choice being made is not taken away.
   const show = () => {
-    const now = JSON.stringify([ports, device.port]);
+    const now = JSON.stringify([ports, device.port, device.wifi_port]);
     if (now === drawn) return false;
     const before = drawn && JSON.parse(drawn);
     drawn = now;
     draw();
-    if (before) announce(ports.includes(device.port) ? "The board is plugged in" : "The board is not plugged in");
+    if (before && !overWifi()) announce(ports.includes(device.port) ? "The board is plugged in" : "The board is not plugged in");
     return true;
   };
   const look = async () => {
@@ -783,8 +789,9 @@ function check() {
         config: "ESPHome does not accept the configuration. The output says what is wrong.",
         flash: shelly ? `This failed: ${output.step}. The last line of the log says why.`
           : output.step.startsWith("Build") ? "The build failed. The end of the log says why. The first build needs the internet."
-            : "The board was not flashed. Check the cable, and that no other program uses the port.",
-        log: "The log stopped. Check the cable, and that no other program uses the port.",
+            : overWifi() ? "The board was not flashed. Is it on, and on the same network as this computer? If it stays out of reach, plug it in and choose its USB port."
+              : "The board was not flashed. Check the cable, and that no other program uses the port.",
+        log: overWifi() ? "The log stopped. Is the board on, and on the same network as this computer?" : "The log stopped. Check the cable, and that no other program uses the port.",
       }[name])));
       announce({ ok: "Done", failed: "Failed", stopped: "Stopped" }[output.state]);
       paint();
@@ -1134,13 +1141,14 @@ function connectFlexplus() {
       await refresh();
       if (output.state === "ok") {
         go(6, false);
-        announce(`The ${it()} is connected to FLEX+`);
+        announce(!shelly && overWifi() ? "The board is flashed. See in FLEX+ that it comes back online" : `The ${it()} is connected to FLEX+`);
         return;
       }
       connectButton.disabled = tryButton.disabled = false;
       waiting.textContent = "";
       setTag(connectTag, output.state === "failed" ? "bad" : "", output.state === "failed" ? "Failed" : "Stopped");
-      if (output.state === "failed") connectProblem.replaceChildren(note("bad", h("p", {}, `This failed: ${output.step}. The end of the log says why.`)));
+      if (output.state === "failed") connectProblem.replaceChildren(note("bad", h("p", {}, `This failed: ${output.step}. The end of the log says why.` +
+        (!shelly && overWifi() && output.step.startsWith("Flash") ? " Is the board on, and on the same network as this computer? If it stays out of reach, plug it in and choose its USB port." : ""))));
     }, (output) => {
       if (output.state === "running") setTag(connectTag, "busy", `${output.step || "Starting"}…`);
       if (output.step.startsWith(shelly ? "Wait" : "Read")) {
@@ -1156,15 +1164,39 @@ function connectFlexplus() {
   connectProblem.after_ = () => { if (!stop.hidden) connectButton.disabled = true; };
   const connectSection = h("section", {}, h("div", { class: "head" }, h("h2", {}, `4. Connect the ${it()}`), connectTag),
     h("p", { class: "soft" }, shelly ? "Puts the certificate and the key on the Shelly, points it at FLEX+'s broker, restarts it and waits until it is connected. What the local test left on it is removed."
-      : "Builds the identity into the firmware, flashes the board over USB and follows its log until it has told FLEX+ that it started. The board forgets the interval and the rules of the local test, and asks FLEX+ for its own."),
+      : "Builds the identity into the firmware, flashes the board and, over USB, follows its log until it has told FLEX+ that it started. Over Wi-Fi the log is not followed: see in FLEX+ that the board comes back online. The board forgets the interval and the rules of the local test, and asks FLEX+ for its own."),
     shelly ? hostChoice() : portChoice(), h("div", { class: "buttons" }, connectButton, stop), waiting, connectProblem, connectLog);
   if (device.job) {
     api(`jobs/${device.job}`).then((output) => { if (output.state === "running" && output.name.startsWith("Connect")) followConnect(device.job); }).catch(() => {});
   }
 
+  // New firmware for a board that is installed: built here, and fetched by the board itself.
+  const updateProblem = h("div", {});
+  const updateLog = logBox("Build log of the update");
+  const built = device.update;
+  const updateButton = button(built ? "Build the update again" : "Build the update", doing(updateProblem, async () => {
+    const { job } = await ours("update-build", {});
+    const output = await new Promise((resolve) => follow(job, updateLog, resolve));
+    if (output.state !== "ok") throw new Error(output.state === "stopped" ? "Stopped." : `This failed: ${output.step}. The end of the log says why.`);
+    await again();
+    announce("The update is built");
+  }));
+  const updateSection = !shelly && done.connected && h("section", {}, h("h2", {}, "Update it over the internet"),
+    h("p", { class: "soft" }, "For a board that is installed, out of reach of the cable and of this network. This builds the firmware from the device's folder as it is now, with your calibration and this copy of the repository, and flashes nothing. ",
+      "The board fetches the firmware itself when it gets the profile's ", h("code", {}, "update"), " command, and goes back to the firmware it had when the new one does not reach FLEX+ within 10 minutes. ",
+      "It has to run firmware 2.1.0 or later for that: a board flashed before then needs one more flash here, over USB or over Wi-Fi."),
+    h("div", { class: "buttons" }, updateButton), updateProblem,
+    built && h("dl", {}, h("dt", {}, "File"), h("dd", {}, built.file), h("dt", {}, "MD5"), h("dd", {}, built.md5),
+      h("dt", {}, "Size"), h("dd", {}, `${built.size} bytes`), h("dt", {}, "Built"), h("dd", {}, built.built)),
+    built && note("warn", h("p", {}, "The file holds this board's private key and its Wi-Fi password. Put it at an HTTPS address that only this board gets, and that stops working soon after.")),
+    built && h("p", {}, "The command for the board, on ", h("code", {}, `${device.id}/ems/cmd`), ", with the address of the file in place of ADDRESS and an id of its own:"),
+    built && copyable(JSON.stringify({ type: "update", id: "update-1", url: "https://ADDRESS", md5: built.md5 })),
+    built && h("p", { class: "soft" }, "The board answers ", h("code", {}, "update"), ", and after its restart ", h("code", {}, "updated"), " with the same id, or ", h("code", {}, "update_failed"), " from the firmware it had."),
+    updateLog);
+
   return [
     ...title("Connect to FLEX+", `You register the ${it()} in FLEX+, and FLEX+ gives you its certificate.`),
-    keyChoice, keySection, bundleSection, trySection, connectSection, done.connected && finished(),
+    keyChoice, keySection, bundleSection, trySection, connectSection, done.connected && finished(), updateSection,
   ];
 }
 

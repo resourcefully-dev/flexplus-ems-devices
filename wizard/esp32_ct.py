@@ -5,13 +5,16 @@ Every value typed in reaches YAML through quoted(), so it cannot break or inject
 """
 
 import base64
+import hashlib
 import importlib.util
 import json
 import os
 import re
 import shutil
+import time
 from pathlib import Path
 
+from jobs import Failure
 from workspace import UserError, write_private
 
 REPOSITORY = Path(__file__).resolve().parent.parent
@@ -20,6 +23,8 @@ TYPE = "esp32-ct"
 OWN_TOPICS = ()  # this firmware publishes nothing but the profile's messages
 YAML_FILE = "flexplus-ct.yaml"
 SECRETS_FILE = "secrets.yaml"
+HEADERS = ("flexplus_profile.h", "flexplus_update.h")  # the firmware's own code, next to the YAML
+UPDATE_FOLDER = "update"  # in the device's folder: the firmware built to send as an update
 
 CLAMP_PINS = (39, 34, 35, 32, 33, 36)  # ADC1; the first three are the defaults, in this order
 # Pins that can drive an output and do not decide how the chip starts, hold its flash or its USB.
@@ -61,17 +66,21 @@ def copy_files(folder):
     """What the board's configuration includes. Never over a file that is there: the calibration of
     the clamps is in one of them."""
     shutil.copytree(SOURCE / "packages", folder / "packages")
-    shutil.copy(SOURCE / "flexplus_profile.h", folder / "flexplus_profile.h")
+    for name in HEADERS:
+        shutil.copy(SOURCE / name, folder / name)
 
 
 def update_profile(folder):
-    """Bring flexplus_profile.h up to date with the repository's. No one edits it, and a folder made
-    before a fix would keep the fault. Returns whether it changed."""
-    new, path = (SOURCE / "flexplus_profile.h").read_bytes(), folder / "flexplus_profile.h"
-    if path.is_file() and path.read_bytes() == new:
-        return False
-    path.write_bytes(new)
-    return True
+    """Bring the firmware's own code, flexplus_profile.h and flexplus_update.h, up to date with the
+    repository's. No one edits it, and a folder made before a fix would keep the fault. Returns
+    whether it changed."""
+    changed = False
+    for name in HEADERS:
+        new, path = (SOURCE / name).read_bytes(), folder / name
+        if not path.is_file() or path.read_bytes() != new:
+            path.write_bytes(new)
+            changed = True
+    return changed
 
 
 # What a package of a folder made before channels lacks, and how it gets it. The files are changed
@@ -121,8 +130,10 @@ def migrate_connection(name):
     return migrate
 
 
+# remote-update.yaml came with updates over the internet: a folder from before gets it as it is.
 MIGRATIONS = (("ct-clamp.yaml", migrate_clamp), ("flexplus-profile.yaml", migrate_profile),
-              ("connect-local.yaml", migrate_connection("local")), ("connect-flexplus.yaml", migrate_connection("flexplus")))
+              ("connect-local.yaml", migrate_connection("local")), ("connect-flexplus.yaml", migrate_connection("flexplus")),
+              ("remote-update.yaml", lambda text: text))
 
 
 def update_files(folder):
@@ -166,6 +177,7 @@ def new_state(device_id, board):
         "ota": False,
         "hotspot_same": True,
         "ota_same": True,
+        "ota_on_board": False,
         "connection": "local",
         "done": {"board": True},
     }
@@ -412,6 +424,7 @@ def render_yaml(state):
         "packages:",
         "  board: !include packages/board.yaml",
         "  profile: !include packages/flexplus-profile.yaml",
+        "  remote_update: !include packages/remote-update.yaml",
         f"  connection: !include packages/connect-{'flexplus' if state['connection'] == 'flexplus' else 'local'}.yaml",
     ]
     for option, package in (("wifi2", "wifi_second: !include packages/wifi-second.yaml"),
@@ -521,18 +534,54 @@ def config_step():
     return ("Check the configuration", ["esphome", "config", YAML_FILE])
 
 
+def wifi_port(state):
+    """The board's name on the network, when the firmware on it takes new firmware over Wi-Fi. A
+    folder from before the wizard kept that has it from the last flash that held."""
+    done = state["done"]
+    on_board = state.get("ota_on_board")
+    if on_board is None:
+        on_board = bool(state["ota"] and (done.get("flash") or done.get("connected")))
+    return f"{state['id']}.local" if on_board else None
+
+
 def flash_steps(port):
+    """Build and flash, over USB or to the board's name on the network."""
     return [
         ("Build the firmware", ["esphome", "compile", YAML_FILE]),
         ("Flash the board", ["esphome", "upload", "--device", port, YAML_FILE]),
     ]
 
 
-def log_step(runner, port):
-    """The board's log over USB, from a fresh start where this ESPHome can ask for one."""
+def log_step(runner, port, wifi=False):
+    """The board's log: over USB from a fresh start, where this ESPHome can ask for one, or over
+    Wi-Fi from where it is."""
     _, options = runner.run(["esphome", "logs", "--help"])
-    reset = ["--reset"] if "--reset" in options else []
+    reset = ["--reset"] if "--reset" in options and not wifi else []
     return ("Read the board's log", ["esphome", "logs", "--device", port, *reset, YAML_FILE])
+
+
+def built_firmware(folder, device_id):
+    """The firmware ESPHome built last in the folder, in the form a board takes over the network."""
+    build = folder / ".esphome" / "build" / device_id
+    # Where this ESPHome leaves it, and where an older one did.
+    found = [file for file in (build / "build" / "firmware.ota.bin", build / ".pioenvs" / device_id / "firmware.ota.bin") if file.is_file()]
+    if not found:
+        raise Failure(f"The build left no firmware.ota.bin under {build}.")
+    return max(found, key=lambda file: file.stat().st_mtime).read_bytes()
+
+
+def keep_update(folder, firmware, now=None):
+    """Keep a built firmware in the device's folder as the update to send, with what the update
+    command needs of it. It holds the device's private key, so it is readable for the installer only."""
+    target = folder / UPDATE_FOLDER
+    target.mkdir(mode=0o700, exist_ok=True)
+    file = target / "firmware.ota.bin"
+    handle = os.open(file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(handle, "wb") as out:
+        out.write(firmware)
+    os.chmod(file, 0o600)
+    return {"file": str(file), "md5": hashlib.md5(firmware).hexdigest(), "size": len(firmware),
+            "built": time.strftime("%Y-%m-%d %H:%M", time.localtime(now))}
 
 
 START_STATE = re.compile(r"-> (\S+)/ems/state (\{.*\"reason\":\"(?:no_rules|boot|no_config|config)\".*\})")

@@ -78,7 +78,10 @@ class App:
     def ports(self):
         return {"ports": getattr(self.runner, "serial_ports", esp32_ct.serial_ports)()}
 
-    def check_port(self, port):
+    def check_port(self, port, state=None):
+        """A USB port that is there now, or the board's own name on the network."""
+        if state and port and port == esp32_ct.wifi_port(state):
+            return port
         if port not in self.ports()["ports"]:
             raise UserError("That port is not there any more. Is the board plugged in?", {"port": "Choose a port."})
         return port
@@ -149,7 +152,7 @@ class App:
         job = self.board_job
         return {
             **state,
-            **({"channels": esp32_ct.channel_list(state)} if state["type"] == esp32_ct.TYPE else {}),
+            **({"channels": esp32_ct.channel_list(state), "wifi_port": esp32_ct.wifi_port(state)} if state["type"] == esp32_ct.TYPE else {}),
             "folder": str(folder),
             "saved": sorted(key for key in saved if key not in ("wifi_ssid", "wifi2_ssid", "local_broker")),
             "wifi_ssid": saved.get("wifi_ssid", ""),
@@ -165,12 +168,21 @@ class App:
         """Change the state of a device. change(state) may also return done steps to drop."""
         with self.lock:
             state = self.workspace.load(device_id)
+            if state.get("type") == esp32_ct.TYPE and state.get("ota_on_board") is None:
+                state["ota_on_board"] = bool(esp32_ct.wifi_port(state))  # before a change drops the steps that say so
             for step in change(state) or ():
                 state["done"].pop(step, None)
             self.workspace.save(state)
 
     def mark(self, device_id, step, value=True):
         self.update(device_id, lambda state: state["done"].update({step: value}))
+
+    def flashed(self, device_id, step):
+        """The board runs what the folder holds: the step is done, and it takes Wi-Fi updates or not."""
+        def change(state):
+            state["done"][step] = True
+            state["ota_on_board"] = bool(state["ota"])
+        self.update(device_id, change)
 
     def electrical(self, device_id, data):
         if self.kind(device_id) is shelly:
@@ -211,7 +223,7 @@ class App:
 
     def set_port(self, device_id, data):
         self.esp32_only(device_id)
-        port = self.check_port(data.get("port"))
+        port = self.check_port(data.get("port"), self.workspace.load(device_id))
         self.update(device_id, lambda state: state.update(port=port))
         return self.device(device_id)
 
@@ -335,7 +347,7 @@ class App:
 
     def ready(self, device_id, *steps):
         state = self.workspace.load(device_id)
-        names = {"network": "Save step 4 first.", "bundle": "Add the bundle first."}
+        names = {"network": "Save step 4 first.", "bundle": "Add the bundle first.", "connected": "Connect the board to FLEX+ first."}
         for step in steps:
             if not state["done"].get(step):
                 raise UserError(names[step], status=409)
@@ -351,18 +363,23 @@ class App:
 
     def flash(self, device_id, _data):
         self.esp32_only(device_id)
-        port = self.check_port(self.ready(device_id, "network")["port"])
+        state = self.ready(device_id, "network")
+        port = self.check_port(state["port"], state)
 
         def on_end(_job, state):
             if state == "ok":
-                self.mark(device_id, "flash")
+                self.flashed(device_id, "flash")
 
         return self.board_steps(device_id, "Flash the board", esp32_ct.flash_steps(port), "local", on_end=on_end)
 
     def log(self, device_id, _data):
         self.esp32_only(device_id)
-        port = self.check_port(self.ready(device_id, "network")["port"])
-        return self.board_steps(device_id, "The board's log", [esp32_ct.log_step(self.runner, port)], gives_way=True)
+        state = self.ready(device_id, "network")
+        port = self.check_port(state["port"], state)
+        wifi = port == esp32_ct.wifi_port(state)
+        if wifi and not state["api"]:
+            raise UserError("The board's log comes over the USB cable. Over Wi-Fi it needs the Home Assistant option of step 4.", status=409)
+        return self.board_steps(device_id, "The board's log", [esp32_ct.log_step(self.runner, port, wifi)], gives_way=True)
 
     # --- The local test
 
@@ -461,10 +478,13 @@ class App:
         return {"job": self.try_job.id}
 
     def connect(self, device_id, _data):
-        """Build the identity in, flash, and follow the log until the board has told FLEX+ it started."""
+        """Build the identity in, flash, and follow the log until the board has told FLEX+ it started.
+        Over Wi-Fi there is no log from the board's start to follow, so it ends with the flashing."""
         if self.kind(device_id) is shelly:
             return self.connect_shelly(device_id)
-        port = self.check_port(self.ready(device_id, "network", "bundle")["port"])
+        state = self.ready(device_id, "network", "bundle")
+        port = self.check_port(state["port"], state)
+        wifi = port == esp32_ct.wifi_port(state)
         if self.try_job:
             self.try_job.finish()
             self.try_job.thread.join(timeout=8)
@@ -479,13 +499,40 @@ class App:
 
         def on_end(_job, state):
             if state == "ok":
-                self.mark(device_id, "connected")
+                self.flashed(device_id, "connected")
                 self.broker_stop(device_id, None)
 
+        steps = [esp32_ct.config_step(), *esp32_ct.flash_steps(port), *(() if wifi else (log,))]
         return self.board_steps(
-            device_id, "Connect the board to FLEX+", [esp32_ct.config_step(), *esp32_ct.flash_steps(port), log],
+            device_id, "Connect the board to FLEX+", steps,
             "flexplus", on_line=on_line, on_end=on_end,
         )
+
+    def update_build(self, device_id, _data):
+        """Build the firmware the board would run now, and keep it with its MD5 as the update to send
+        with the profile's update command. Nothing is flashed: the board fetches it itself. The
+        steps stay done, since the board still runs what it was flashed with."""
+        self.esp32_only(device_id)
+        self.ready(device_id, "network", "bundle", "connected")
+        folder = self.workspace.folder(device_id)
+
+        def change(state):
+            esp32_ct.update_files(folder)
+            esp32_ct.write_yaml(folder, state)
+            state.pop("update", None)  # the one built before is not what the folder holds now
+
+        def keep(_task):
+            firmware = getattr(self.runner, "built_firmware", esp32_ct.built_firmware)(folder, device_id)
+            kept = esp32_ct.keep_update(folder, firmware)
+            self.update(device_id, lambda state: state.update(update=kept))
+            yield f"Kept as {kept['file']}"
+            yield f"MD5 {kept['md5']}, {kept['size']} bytes"
+
+        with self.lock:
+            self.free_board()
+            self.update(device_id, change)
+            steps = [esp32_ct.config_step(), esp32_ct.flash_steps("")[0], ("Keep the firmware", keep)]
+            return self.board_steps(device_id, "Build the update", steps)
 
     def demo_bundle(self, device_id, data):
         """With --demo only: what FLEX+ would hand out, right or wrong."""
@@ -501,7 +548,7 @@ POSTS = {
     "flash": App.flash, "log": App.log, "broker-start": App.broker_start, "broker-stop": App.broker_stop,
     "command": App.command, "skip": App.skip, "key": App.key, "bundle": App.add_bundle, "try": App.try_bundle,
     "connect": App.connect, "demo-bundle": App.demo_bundle, "networks": App.networks, "host": App.set_host,
-    "setup": App.setup,
+    "setup": App.setup, "update-build": App.update_build,
 }
 
 

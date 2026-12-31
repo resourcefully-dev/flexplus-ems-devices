@@ -70,6 +70,7 @@ METER_REASONS = {
     "boot", "no_rules", "no_config", "config", "bad_config", "rules", "rules_above_ceiling", "reduce",
     "release", "bad_until", "no_heartbeat", "min_gap", "max_duration", "daily_cap", "time_not_synced",
     "until_passed", "heartbeat_timeout", "switch_off", "bad_command", "device_error",
+    "update", "bad_update", "busy", "updated", "update_failed",
 }
 
 
