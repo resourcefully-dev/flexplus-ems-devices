@@ -66,7 +66,7 @@ release of each is published in one small file, the firmware version manifest:
     https://resourcefully-dev.github.io/flexplus-ems-devices/firmware.json
 
 ```json
-{"v":1,"models":{"esp32-ct":{"fw":"2.1.0","released":"2026-12-31"}}}
+{"v":1,"models":{"esp32-ct":{"fw":"2.1.0","released":"2026-12-31"}},"scripts":{"flexplus-meter":{"version":"1.0.0"}}}
 ```
 
 | Key | Meaning |
@@ -75,6 +75,8 @@ release of each is published in one small file, the firmware version manifest:
 | `models` | One entry per model with a release. The key is the `model` of the firmware's [info message](spec/common-rules.md#the-info-message), byte for byte |
 | `fw` | The latest released version of that model: the `fw` of its info message, byte for byte |
 | `released` | The day that release was tagged, in UTC, as `YYYY-MM-DD` |
+| `scripts` | One entry per Shelly script that carries a version. The key is the script's name on the device, `flexplus-meter` or `flexplus-watchdog` |
+| `version` | The version of that script as it is on main in this repository |
 
 FLEX+ reads it to tell an owner that a device runs an older firmware than the latest release.
 The file is public, needs no credentials, and its address does not change. It holds model
@@ -85,10 +87,28 @@ has its private key and its Wi-Fi password compiled in and is built per device, 
 |---|---|---|
 | `esp32-ct` | [ESP32 CT clamp sensor](devices/esphome/ct-clamp/README.md) | `FIRMWARE_VERSION` in [`flexplus_profile.h`](devices/esphome/ct-clamp/flexplus_profile.h) |
 
-A model that takes no updates has no entry: no Shelly has one.
+A model that takes no updates has no entry under `models`: no Shelly has one. What runs on a
+Shelly is Shelly's own firmware, and its info message carries that firmware's version, which is
+not released here.
 
-The rules, which the tests of every pull request check with
-`tools/firmware_manifest.py check`:
+### The Shelly scripts
+
+The [Shelly scripts](devices/shelly/pro-3em/README.md) are written and tested in the FLEX+
+repository and copied here byte for byte. A script says its version in one line of its own:
+
+```js
+let SCRIPT_VERSION = "1.0.0";
+```
+
+The line is written in FLEX+, in that exact form, and raised there with every change to the
+script. The manifest names the version of the copy on main here, so it changes when a copy is
+merged, without a tag. A script changed in FLEX+ has reached this repository once the manifest
+names its new version. A script without the line has no entry, and the tests fail on a line in
+another form.
+
+### The rules for a firmware
+
+The tests of every pull request check these with `tools/firmware_manifest.py check`:
 
 - **A version is `MAJOR.MINOR.PATCH`**, three numbers in digits without leading zeros and
   without a suffix, so two versions are ordered by comparing the numbers from the left: `2.10.0`

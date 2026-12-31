@@ -52,11 +52,11 @@ class FirmwareManifestTest(unittest.TestCase):
         self.repository = Repository(folder.name)
         self.folder = self.repository.folder
 
-    def build(self):
-        return firmware_manifest.build(self.folder, FIRMWARES)
+    def build(self, scripts=None):
+        return firmware_manifest.build(self.folder, FIRMWARES, scripts or {})
 
     def check(self, **options):
-        return firmware_manifest.check(self.folder, FIRMWARES, main="main", **options)
+        return firmware_manifest.check(self.folder, FIRMWARES, main="main", **{"scripts": {}, **options})
 
     def refused(self, words, **options):
         with self.assertRaises(firmware_manifest.Problem) as raised:
@@ -66,7 +66,7 @@ class FirmwareManifestTest(unittest.TestCase):
     def test_no_release_gives_no_entry(self):
         self.repository.source("1.0.0")
         self.repository.commit()
-        self.assertEqual(self.build(), {"v": 1, "models": {}})
+        self.assertEqual(self.build(), {"v": 1, "models": {}, "scripts": {}})
         self.check()
 
     def test_the_manifest_holds_the_highest_release_and_its_date(self):
@@ -75,7 +75,7 @@ class FirmwareManifestTest(unittest.TestCase):
         self.repository.source("1.10.0")
         self.repository.commit("acme-ct-v1.10.0")
         self.repository.commit("docs-v3")  # not a release of any model
-        self.assertEqual(self.build(), {"v": 1, "models": {"acme-ct": {"fw": "1.10.0", "released": "2026-12-09"}}})
+        self.assertEqual(self.build(), {"v": 1, "models": {"acme-ct": {"fw": "1.10.0", "released": "2026-12-09"}}, "scripts": {}})
         self.check(tag="acme-ct-v1.10.0")
 
     def test_a_commit_after_the_release_does_not_change_the_manifest(self):
@@ -131,11 +131,29 @@ class FirmwareManifestTest(unittest.TestCase):
         self.refused("not on main", tag="acme-ct-v1.1.0")
         self.refused("not a release", tag="other-v1.1.0")
 
+    def test_a_script_is_listed_from_its_version_line_without_a_tag(self):
+        scripts = {"flexplus-meter": "meter.js", "flexplus-watchdog": "watchdog.js"}
+        self.repository.source("1.0.0")
+        self.repository.write("meter.js", '// the meter\nlet SCRIPT_VERSION = "1.4.0";\nlet KEY = "x";\n')
+        self.repository.write("watchdog.js", "// no version line yet\n")
+        self.assertEqual(self.build(scripts)["scripts"], {"flexplus-meter": {"version": "1.4.0"}})
+        self.check(scripts=scripts)
+
+    def test_a_script_version_in_another_form_is_refused(self):
+        scripts = {"flexplus-meter": "meter.js"}
+        self.repository.source("1.0.0")
+        for line in ('let SCRIPT_VERSION = "1.4";', 'const SCRIPT_VERSION = "1.4.0";', "let SCRIPT_VERSION = '1.4.0';",
+                     'let SCRIPT_VERSION = "1.4.0";\nlet SCRIPT_VERSION = "1.4.1";'):
+            self.repository.write("meter.js", line + "\n")
+            with self.assertRaises(firmware_manifest.Problem, msg=line):
+                self.check(scripts=scripts)
+
     def test_this_repository(self):
         """The firmwares listed in the tool are there, and each has a model and a version."""
         root = Path(__file__).resolve().parent.parent.parent
         found = firmware_manifest.current(root, firmware_manifest.FIRMWARES)
         self.assertEqual([model for _, model, _ in found], ["esp32-ct"])
+        firmware_manifest.script_versions(root, firmware_manifest.SCRIPTS)
 
 
 if __name__ == "__main__":

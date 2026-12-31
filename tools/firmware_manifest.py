@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The firmware version manifest: which firmware is the latest release, per model.
+"""The firmware version manifest: which firmware is the latest release, per model, and which
+version of each Shelly script is on main.
 
 FLEX+ reads it to tell an owner that a device runs an older firmware than the latest release.
 It is published with the documentation site, as firmware.json, and is described in the
@@ -14,6 +15,10 @@ its info message from. A release is a git tag `<model>-v<fw>` on a commit of mai
 is made from those tags and holds nothing else, so it changes when a release is tagged and never
 with a commit. Each tag's own source is read, and a tag that differs from the `fw` compiled from
 its commit is an error.
+
+A Shelly script is another matter. Its source is the FLEX+ repository, it is copied here byte
+for byte, and its version is a line in the script itself. The manifest names the version of the
+copy on main, so FLEX+ can see that a script it changed has arrived here. It has no release tag.
 
 It needs git and the repository's tags: `git fetch --tags`, or `fetch-depth: 0` in a workflow.
 """
@@ -43,6 +48,15 @@ FIRMWARES = [
         ],
     },
 ]
+
+# The Shelly scripts, by the name each has on the device. Their source is the FLEX+ repository
+# (tools/check-shelly-scripts.sh), so the version line is written there and arrives with a copy.
+# A script that has no such line yet has no entry.
+SCRIPTS = {
+    "flexplus-meter": "devices/shelly/pro-3em/meter.js",
+    "flexplus-watchdog": "devices/shelly/pro-3em/watchdog.js",
+}
+SCRIPT_VERSION = r'^let SCRIPT_VERSION = "([^"]*)";$'
 
 # MAJOR.MINOR.PATCH in digits, without leading zeros and without a suffix.
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
@@ -120,22 +134,43 @@ def releases(repository, firmware, model):
     return sorted(found, key=lambda release: version_key(release[0]))
 
 
-def build(repository, firmwares=FIRMWARES):
-    """The manifest: per model with a release, its highest released version and that tag's date."""
+def script_versions(repository, scripts):
+    """The version of each script in the work tree that has a version line, by script name."""
+    found = {}
+    for name, source in sorted(scripts.items()):
+        path = Path(repository) / source
+        if not path.is_file():
+            raise Problem(f"{source}: no such file")
+        text = path.read_text(encoding="utf-8")
+        matches = re.findall(SCRIPT_VERSION, text, re.M)
+        if not matches and "SCRIPT_VERSION" not in text:
+            continue
+        if len(matches) != 1:
+            raise Problem(f'{source}: expected one line `let SCRIPT_VERSION = "<MAJOR.MINOR.PATCH>";`, found {len(matches)}')
+        if not VERSION.fullmatch(matches[0]):
+            raise Problem(f"{source}: the version {matches[0]!r} is not MAJOR.MINOR.PATCH in digits")
+        found[name] = {"version": matches[0]}
+    return found
+
+
+def build(repository, firmwares=FIRMWARES, scripts=SCRIPTS):
+    """The manifest: per model with a release, its highest released version and that tag's date;
+    per script with a version line, that version."""
     models = {}
     for firmware, model, _ in current(repository, firmwares):
         released = releases(repository, firmware, model)
         if released:
             fw, _, date = released[-1]
             models[model] = {"fw": fw, "released": date}
-    return {"v": MANIFEST_VERSION, "models": dict(sorted(models.items()))}
+    return {"v": MANIFEST_VERSION, "models": dict(sorted(models.items())), "scripts": script_versions(repository, scripts)}
 
 
-def check(repository, firmwares=FIRMWARES, tag=None, main="origin/main"):
+def check(repository, firmwares=FIRMWARES, tag=None, main="origin/main", scripts=SCRIPTS):
     """Raises a Problem when the work tree's versions and the release tags do not agree.
 
     With `tag`, also when that tag is not a release on `main`.
     """
+    script_versions(repository, scripts)
     known = {}
     for firmware, model, fw in current(repository, firmwares):
         released = releases(repository, firmware, model)
