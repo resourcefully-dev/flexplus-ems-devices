@@ -30,7 +30,7 @@ without it, at a cost the sentence names. "May" leaves the choice to the vendor.
 
 | Chapter | What it holds |
 |---|---|
-| [Common rules](common-rules.md) | What holds for every device: terms, identity and connection, receiving and keeping the bundle, topics, messages in general, telemetry and its channel form, the info message, the live view, the commands `heartbeat`, `config` and `watch`, state messages and their reasons, error reports, and how the profile maps onto S2 |
+| [Common rules](common-rules.md) | What holds for every device: terms, identity and connection, receiving and keeping the bundle, topics, messages in general, telemetry and its channel form, the info message, the live view, the commands `heartbeat`, `config`, `watch` and `update`, state messages and their reasons, error reports, and how the profile maps onto S2 |
 | [Meters and switches](meters-and-switches.md) | A meter, with or without one on/off switch: the relay rules and their ceilings, the commands `rules`, `reduce` and `release`, the fallback, a lost clock, start and stored settings, a meter without a switch, and two worked examples, one of a meter with channels |
 | [Storage devices](storage-devices.md) | A battery or another storage device: storage telemetry, the commands `setpoint` and `stop`, the storage ceilings and fallback, a lost clock, start, and a worked example |
 | [Conformance checklist](conformance-checklist.md) | Every must and should of the three chapters as a list to tick off |

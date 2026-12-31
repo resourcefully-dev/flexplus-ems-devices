@@ -1,6 +1,6 @@
 # Common rules
 
-> Part of [the FLEX+ MQTT profile, version 1](README.md). This chapter holds for every device: identity and connection, topics, telemetry and its channel form, the info message, the live view, the commands every device takes, state messages and error reports, and how the profile maps onto S2. The switch is in [Meters and switches](meters-and-switches.md), a battery in [Storage devices](storage-devices.md).
+> Part of [the FLEX+ MQTT profile, version 1](README.md). This chapter holds for every device: identity and connection, topics, telemetry and its channel form, the info message, the live view, the commands every device takes, firmware updates, state messages and error reports, and how the profile maps onto S2. The switch is in [Meters and switches](meters-and-switches.md), a battery in [Storage devices](storage-devices.md).
 
 ## Terms
 
@@ -519,7 +519,7 @@ reaches the device's stored readings, its quarter-hour totals or its alarms.
 
 ## Commands
 
-FLEX+ publishes commands on `<thing>/ems/cmd`, QoS 1, not retained. These eight are all of
+FLEX+ publishes commands on `<thing>/ems/cmd`, QoS 1, not retained. These nine are all of
 them.
 
 | Command | Exactly as FLEX+ sends it | Who gets it |
@@ -532,6 +532,7 @@ them.
 | `setpoint` | `{"type":"setpoint","id":"<id>","power_w":<W>,"until":<unix s>}` | A storage device, when a person starts a setpoint |
 | `stop` | `{"type":"stop","id":"<id>"}` | A storage device, when a person stops one |
 | `watch` | `{"type":"watch","seconds":<s>,"id":"<id>"}` | Every device, while a person has its live readings open in FLEX+'s app, renewed before the previous one runs out |
+| `update` | `{"type":"update","id":"<id>","url":"<https url>","md5":"<32 hex digits>"}` | A device that takes firmware updates, when a person starts one for it. A device need not take them; see [`update`](#update) |
 
 `<id>` is a UUID FLEX+ chooses per command. A `watch` carries a string FLEX+ builds around a
 UUID, such as `live-9b2e4f6a-1c3d-4e5f-8a7b-6c5d4e3f2a1b`; the device treats every `id` as an
@@ -547,14 +548,16 @@ A device handles every message on `<thing>/ems/cmd` in this order.
 2. When it has an `id` that is not a string of at most 64 characters: answer `bad_command`,
    without an `id`.
 3. Otherwise, by `type`, on a meter:
-    - `heartbeat`, `config`, `rules` and `watch` are handled as below, with or without valid
-      rules.
+    - `heartbeat`, `config`, `rules`, `watch` and, on a device that takes updates, `update` are
+      handled as below, with or without valid rules.
     - `reduce` and `release` are answered `no_rules` while the device holds no valid rules, and
       handled as below once it does.
     - Any other `type`, or none: answer `bad_command`. So a meter answers `setpoint` and `stop`
-      with `bad_command`; FLEX+ sends them to storage devices only.
+      with `bad_command`; FLEX+ sends them to storage devices only. A device that takes no
+      updates answers `update` the same way.
 4. Otherwise, by `type`, on a storage device:
-    - `heartbeat`, `config` and `watch` are handled as below.
+    - `heartbeat`, `config`, `watch` and, on a device that takes updates, `update` are handled
+      as below.
     - `setpoint` and `stop` are handled as [`setpoint`](storage-devices.md#setpoint) and [`stop`](storage-devices.md#stop) say.
     - `rules`, `reduce` and `release` are answered `no_switch`.
     - Any other `type`, or none: answer `bad_command`.
@@ -607,6 +610,55 @@ message for a valid `watch`, also when it carries an `id`; the live messages are
 
 A `watch` changes nothing about the switch, the rules, a setpoint or the heartbeat, and a device
 that holds no rules or no interval serves it all the same.
+
+### `update`
+
+Optional. With an `update`, FLEX+ tells a device to fetch new firmware from an address and to
+install it. A device that takes no updates answers `bad_command`, as for any `type` it does not
+know, and FLEX+ then sends it no other.
+
+- `url` is where the firmware is, as a string of at most 512 characters that starts with
+  `https://`. The address may redirect. It is for this device alone and holds for a short time:
+  a firmware may carry the device's private key, so it is never at a public address.
+- `md5` is the MD5 of the firmware file, as 32 hexadecimal digits in lower case. It guards
+  against a broken download. That the firmware is FLEX+'s to send rests on the broker, which
+  lets only FLEX+ publish on `<thing>/ems/cmd`, and on the TLS of the address.
+
+The device checks, in this order, and answers the first refusal that applies, echoing the
+command's `id`. Nothing changes on a refusal.
+
+| Order | Refused when | Answer |
+|---|---|---|
+| 1 | The command has no `id`; `url` is missing, is not a string, does not start with `https://` or is longer than 512 characters; or `md5` is missing or is not 32 hexadecimal digits in lower case | `bad_update` |
+| 2 | The switch is reduced, a storage device follows a setpoint, or an earlier update is still being fetched | `busy` |
+
+When neither applies, the device answers `update` at once, and only then fetches the firmware.
+While it fetches and installs, it may stop reporting and answering for a few minutes. What
+follows is one of two state messages, each with the `id` of the `update` command:
+
+- **`updated`**, from the new firmware. The device restarted into it, connected to the broker
+  and published its start states as after any start ([Start and stored
+  settings](meters-and-switches.md#start-and-stored-settings)); `updated` follows them, and the
+  info message, with the new `fw` if the device sends one, follows `updated`.
+- **`update_failed`**, from the firmware the device had. The download failed, its MD5 was
+  another, the device could not install it, or the new firmware did not get as far as the
+  broker. The device goes on, or is back, on the firmware it had. When it restarted on the way,
+  `update_failed` follows its start states.
+
+Rules for the device:
+
+1. It keeps the firmware it had until the new one has connected to the broker. A new firmware
+   that has not connected within 10 minutes of its start gives way to the old one, which then
+   says `update_failed`. This is a must: a device that cannot return is lost to FLEX+ when an
+   update carries a wrong network password or a wrong certificate.
+2. An update changes nothing the device stores: the reporting interval, the rules, the
+   counters, a day's reduced seconds and the end of the last reduction stay as they were, so a
+   counter never starts again from a lower value.
+3. It holds the `id` of the update across its restarts, until it has said `updated` or
+   `update_failed`. A device that lost power while fetching says `update_failed` after its
+   start states.
+4. An `update` whose answer was `update` and that arrives again, as QoS 1 allows, is answered
+   `busy` while the first is being fetched.
 
 ## State messages
 
@@ -663,6 +715,10 @@ one that kind does not send. A meter's reasons are the ones version 1 has always
 | `switch_off` | Meter | The switch left reduced without the device asking, by a local button or the vendor's own app for example | never | No |
 | `local_override` | Storage device | The device left a setpoint for its own control without FLEX+ asking, by the vendor's own app or a local control for example | never | Yes |
 | `no_switch` | Storage device | It answers a `rules`, `reduce` or `release`: it has no switch | the command's | No |
+| `update` | Every device that takes updates | An `update` was accepted: the device fetches the firmware now | the command's | No |
+| `bad_update`, `busy` | Every device that takes updates | An `update` was refused | the command's | No |
+| `updated` | Every device that takes updates | The device runs the firmware of an `update`, and is connected again | the `update` command's | No; the start state before it did |
+| `update_failed` | Every device that takes updates | An `update` did not end in new firmware; the device runs the firmware it had | the `update` command's | No |
 | `bad_command` | Every device | The message was not a command, or a command was malformed (see [Commands](#commands)), a `watch` with a bad `seconds` included | the command's, except for steps 1 and 2 of the handling order | No |
 | `device_error` | Every device | Optional; see [Error reports](#error-reports). The device caught an error and carried on | never | No |
 
@@ -672,6 +728,10 @@ How FLEX+ reads them:
   carried out. The reason must match the command's `type`. A `rules` answer marks the rules
   applied only when its `rules` object holds the values FLEX+ sent. A carried-out `stop` ends
   the setpoint FLEX+ has open for the device.
+- `update` with an `id` marks that `update` command accepted, and FLEX+ then waits for
+  `updated` or `update_failed` with the same `id`: the first marks the update carried out, the
+  second marks it failed. FLEX+ waits 30 minutes for either, and records an update without one
+  as unconfirmed. It sends an `update` once and never again by itself.
 - Every refusal reason with an `id` marks that command refused, with the reason. FLEX+ keeps no
   record of `watch` commands, so a refused `watch` is only logged.
 - `boot`, `until_passed`, `max_duration`, `daily_cap`, `heartbeat_timeout`, `time_not_synced`
@@ -693,8 +753,10 @@ when:
 - `id` is present and neither a string nor `null`. An `"id": null` counts as no `id`;
 - it carries an `id` with `boot`, `no_config`, `until_passed`, `heartbeat_timeout`,
   `switch_off`, `local_override` or `device_error`: those are never answers;
-- it answers a command with `config`, `rules`, `reduce`, `release`, `setpoint` or `stop` and
-  that is not the command's `type`, as `release` for a `reduce` or `stop` for a `setpoint`;
+- it answers a command with `config`, `rules`, `reduce`, `release`, `setpoint`, `stop` or
+  `update` and that is not the command's `type`, as `release` for a `reduce` or `stop` for a
+  `setpoint`;
+- it is an `updated` or an `update_failed` without an `id`;
 - it answers a `rules` command with `reason` `rules` and no `rules` object;
 - it is a `device_error` whose `where` or `error` is present and is not a string (`null`
   included), or is longer than 80 characters.
