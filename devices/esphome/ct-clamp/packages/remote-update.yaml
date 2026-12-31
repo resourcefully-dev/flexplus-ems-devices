@@ -1,0 +1,32 @@
+# New firmware over the internet: the board fetches it when FLEX+ sends the update command of the
+# profile, checks its MD5 and restarts into it. The firmware it had stays on the board, and comes
+# back when the new one has not reached the broker within 10 minutes of its start. The logic is in
+# flexplus_profile.h; this package gives it the download and the way back.
+#
+# The firmware of a board holds its certificate, its private key and its Wi-Fi password, so each
+# board has a firmware of its own, and the address FLEX+ sends is for that board alone.
+
+esphome:
+  includes:
+    - flexplus_update.h
+  on_boot:
+    then:
+      - lambda: |-
+          flexplus::meter.set_updater(
+              (uint32_t) App.get_build_time(),
+              [](const std::string &url, const std::string &md5) {
+                id(flexplus_fetch).set_md5(md5);
+                id(flexplus_fetch).set_url(url);
+                id(flexplus_fetch).flash();
+              },
+              flexplus::boot_previous_firmware);
+
+# The download, over HTTPS only: the server's certificate is checked against the certificate
+# authorities the ESP32's framework ships.
+http_request:
+  verify_ssl: true
+  timeout: 15s
+
+ota:
+  - platform: http_request
+    id: flexplus_fetch

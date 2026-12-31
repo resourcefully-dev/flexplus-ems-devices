@@ -23,6 +23,8 @@ packages:
   board: !include packages/board.yaml
   # The FLEX+ MQTT profile: the clock, the commands, the reports and the live view.
   profile: !include packages/flexplus-profile.yaml
+  # New firmware over the internet, when FLEX+ sends the update command.
+  remote_update: !include packages/remote-update.yaml
 
   # EDIT: the broker. Test against a broker on your own computer first (connect-local), then
   # switch to FLEX+ (connect-flexplus). Keep exactly one of the two lines.

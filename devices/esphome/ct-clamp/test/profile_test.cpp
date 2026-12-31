@@ -7,7 +7,9 @@
 // what a board forgets when it moves from the test broker to FLEX+. Then the same for a board with
 // a relay: the spec's worked example, every refusal, every fallback rule, the daily count and the
 // minimum gap across a restart, rules changed while reduced, a clock that is lost, goes back or
-// stands still, and a relay switched by something else. Run it with ./run.sh.
+// stands still, and a relay switched by something else. Then updates: every refusal, a download
+// that fails, the new firmware saying updated, the old one saying update_failed, and the way back
+// when the new one does not reach the broker. Run it with ./run.sh.
 #include "flexplus_profile.h"
 #include <algorithm>
 #include <iostream>
@@ -327,6 +329,132 @@ static void switch_tests() {
 }
 
 // Advance the clock by n seconds with a board of several clamps: clamp i + 1 reads amps[i], and gives no reading below 0.
+// A board that takes updates: what a download is asked for, and whether the board went back.
+struct Updater {
+  std::vector<std::pair<std::string, std::string>> fetched;
+  int went_back = 0;
+  bool can_go_back = true;
+  void give(flexplus::Meter &m, uint32_t build) {
+    m.set_updater(build, [this](const std::string &url, const std::string &md5) { fetched.push_back({url, md5}); },
+                  [this]() { went_back++; return can_go_back; });
+  }
+};
+static std::vector<mqtt::Msg> states(const std::vector<mqtt::Msg> &all) {
+  std::vector<mqtt::Msg> v; for (auto &m : all) if (m.topic.find("/ems/state") != std::string::npos) v.push_back(m); return v; }
+
+static void update_tests() {
+  std::vector<mqtt::Msg> v;
+  const time_t NOON = 1796644800;
+  const std::string URL = "https://updates.example/esp32-ct-a1b2c3/firmware.ota.bin?token=abc";
+  const std::string MD5 = "0123456789abcdef0123456789abcdef";
+  auto command = [](const std::string &id, const std::string &url, const std::string &md5) {
+    return "{\"type\":\"update\"" + (id.empty() ? "" : ",\"id\":\"" + id + "\"") + ",\"url\":\"" + url + "\",\"md5\":\"" + md5 + "\"}"; };
+
+  std::cout << "Updates: a board without the updater\n";
+  {
+    wipe(); Board b(NOON);
+    expect(says(b.cmd(command("up1", URL, MD5)), "bad_command", false, "up1"), "update is a command it does not know: bad_command");
+  }
+
+  std::cout << "Updates: refusals\n";
+  {
+    wipe(); Board b(NOON); Updater u; u.give(b.m, 100);
+    expect(says(b.cmd(command("", URL, MD5)), "bad_update", false, ""), "without an id: bad_update");
+    expect(says(b.cmd(R"({"type":"update","id":"up1","md5":"0123456789abcdef0123456789abcdef"})"), "bad_update", false, "up1"), "without a url: bad_update");
+    expect(says(b.cmd(R"({"type":"update","id":"up1","url":5,"md5":"0123456789abcdef0123456789abcdef"})"), "bad_update", false, "up1"), "a url that is no string: bad_update");
+    expect(says(b.cmd(command("up1", "http://updates.example/firmware.ota.bin", MD5)), "bad_update", false, "up1"), "a url without https: bad_update");
+    expect(says(b.cmd(command("up1", "https://", MD5)), "bad_update", false, "up1"), "a url of https:// alone: bad_update");
+    expect(says(b.cmd(command("up1", "https://e.example/" + std::string(495, 'a'), MD5)), "bad_update", false, "up1"), "a url of 513 characters: bad_update");
+    expect(says(b.cmd(command("up1", URL, "0123456789ABCDEF0123456789ABCDEF")), "bad_update", false, "up1"), "an md5 in upper case: bad_update");
+    expect(says(b.cmd(command("up1", URL, "0123456789abcdef")), "bad_update", false, "up1"), "an md5 of 16 digits: bad_update");
+    expect(says(b.cmd(R"({"type":"update","id":"up1","url":"https://updates.example/f.bin"})"), "bad_update", false, "up1"), "without an md5: bad_update");
+    b.rules(30, 5, 240, 3); b.beat(); b.reduce(600);
+    expect(says(b.cmd(command("up1", URL, MD5)), "busy", true, "up1") && b.relay.on, "while reduced: busy, and the relay stays on");
+    run(b.m, 5, 1.0f);
+    expect(u.fetched.empty(), "nothing was fetched for any of them");
+    { Board again(clk.t); Updater u2; u2.give(again.m, 100); v = states(since());
+      expect(v.size() == 2 && says({v[0]}, "boot", false, "") && says({v[1]}, "no_config", false, ""), "and a restart after refusals says nothing of an update"); }
+  }
+
+  std::cout << "Updates: a download that fails\n";
+  {
+    wipe(); Board b(NOON); Updater u; u.give(b.m, 100);
+    b.cmd(R"({"type":"config","id":"c","report_interval_seconds":300})");
+    v = b.cmd(command("up2", "https://e.example/" + std::string(494, 'a'), MD5)); show(v);
+    expect(says(v, "update", false, "up2") && u.fetched.empty(), "a url of 512 characters: update at once, and no download yet");
+    expect(says(b.cmd(command("up3", URL, MD5)), "busy", false, "up3"), "another update meanwhile: busy");
+    run(b.m, 1, 1.0f); expect(u.fetched.empty() && states(since()).empty(), "one second later: still not fetching");
+    run(b.m, 1, 1.0f); v = states(since()); show(v);
+    expect(u.fetched.size() == 1 && u.fetched[0].second == MD5 && u.fetched[0].first.size() == 512, "two seconds after the answer: fetched once, with the url and the md5");
+    expect(says(v, "update_failed", false, "up2"), "the download returned: update_failed with the update's id");
+    run(b.m, 700, 1.0f); expect(states(since()).empty() && u.went_back == 0 && u.fetched.size() == 1, "nothing more follows, and the board stays on its firmware");
+    v = b.cmd(command("up4", URL, MD5)); expect(says(v, "update", false, "up4"), "a new update is taken again");
+    run(b.m, 2, 1.0f); expect(says(states(since()), "update_failed", false, "up4") && u.fetched.size() == 2 && u.fetched[1].first == URL, "and fetched");
+    { Board again(clk.t); Updater u2; u2.give(again.m, 100); v = states(since());
+      expect(says(v, "no_rules", false, ""), "a restart after a failure that was told says nothing of it"); }
+  }
+
+  std::cout << "Updates: the new firmware\n";
+  {
+    wipe();
+    { Board b(NOON); Updater u; u.give(b.m, 100);
+      b.cmd(R"({"type":"config","id":"c","report_interval_seconds":300})"); b.rules(30, 5, 240, 3);
+      run(b.m, 400, 2.0f); since();
+      expect(says(b.cmd(command("up5", URL, MD5)), "update", false, "up5"), "update accepted");
+      b.m.save(); }  // the download restarts the board, which stores its counters on the way
+    clk.t += 60;
+    { flexplus::Meter m; Updater u; Relay relay; relay.meter = &m; clk.valid = true;
+      m.set_switch([&relay](bool on) { relay.write(on); }); u.give(m, 200); m.begin("acme-em-0042", &clk);
+      since(); connect(m); v = since(); show(v);
+      expect(v.size() == 3 && says({v[0]}, "boot", false, "") && says({v[1]}, "updated", false, "up5") && info(v[2]),
+             "another build starts: boot, then updated with the update's id, then the info");
+      run(m, 700, 2.0f); expect(u.went_back == 0, "it reached the broker, so it stays");
+      v = since(); bool report = false; for (auto &x : v) report = report || (x.topic == "acme-em-0042/ems/telemetry" && has(x, "\"power_w\":4"));
+      expect(report, "and it reports on with the interval and the counters it had");
+      connect(m); v = states(since()); show(v);
+      expect(says(v, "updated", false, "up5"), "a reconnect republishes the last state, and says updated only that once"); }
+    { Board again(clk.t); Updater u2; u2.give(again.m, 200); v = states(since());
+      expect(v.size() == 1 && says(v, "boot", false, ""), "its next start is an ordinary one"); }
+  }
+
+  std::cout << "Updates: the board stopped while fetching\n";
+  {
+    wipe();
+    { Board b(NOON); Updater u; u.give(b.m, 100); b.cmd(command("up6", URL, MD5)); }
+    { flexplus::Meter m; Updater u; clk.t = NOON + 30; u.give(m, 100); m.begin("acme-em-0042", &clk); since(); connect(m); v = since(); show(v);
+      expect(v.size() == 4 && says({v[0]}, "no_rules", false, "") && says({v[1]}, "no_config", false, "") && says({v[2]}, "update_failed", false, "up6") && info(v[3]),
+             "the same build starts: its start states, then update_failed with the id, then the info");
+      run(m, 700, 1.0f); expect(u.went_back == 0 && u.fetched.empty(), "it neither fetches again nor goes back"); }
+  }
+
+  std::cout << "Updates: the new firmware does not reach the broker\n";
+  {
+    wipe();
+    { Board b(NOON); Updater u; u.give(b.m, 100); b.cmd(command("up7", URL, MD5)); }
+    { flexplus::Meter m; Updater u; clk.t = NOON + 60; u.give(m, 200); m.begin("acme-em-0042", &clk);
+      C->connected = false; since();
+      run(m, 599, 1.0f); expect(u.went_back == 0, "599 seconds without the broker: it waits");
+      run(m, 1, 1.0f); expect(u.went_back == 1, "600 seconds: it goes back to the firmware before");
+      C->connected = true; }
+    { flexplus::Meter m; Updater u; clk.t += 20; u.give(m, 100); m.begin("acme-em-0042", &clk); since(); connect(m); v = states(since()); show(v);
+      expect(v.size() == 3 && says({v[2]}, "update_failed", false, "up7"), "the old build is back: update_failed with the id after its start states"); }
+    wipe();
+    { Board b(NOON); Updater u; u.give(b.m, 100); b.cmd(command("up8", URL, MD5)); }
+    { flexplus::Meter m; Updater u; u.can_go_back = false; clk.t = NOON + 60; u.give(m, 200); m.begin("acme-em-0042", &clk);
+      C->connected = false; since(); run(m, 900, 1.0f);
+      expect(u.went_back == 1, "when it cannot go back it tries once, and stays");
+      C->connected = true; m.on_connect(); m.tick(); v = states(since()); show(v);
+      expect(v.size() == 3 && says({v[2]}, "updated", false, "up8"), "and says updated once it does reach the broker"); }
+    wipe();
+    { Board b(NOON); Updater u; u.give(b.m, 100); b.cmd(command("up9", URL, MD5)); }
+    { flexplus::Meter m; Updater u; clk.t = NOON + 60; u.give(m, 200); m.begin("acme-em-0042", &clk);
+      C->connected = false; since(); run(m, 300, 1.0f);
+      C->connected = true; m.on_connect(); m.tick(); since();
+      C->connected = false; run(m, 900, 1.0f); expect(u.went_back == 0, "a broker lost after it was reached once is no reason to go back");
+      C->connected = true; }
+  }
+}
+
 static void runc(flexplus::Meter &m, int n, std::vector<float> amps) {
   for (int i = 0; i < n; i++) { clk.t++; fake_millis += 1000;
     if (clk.t % 2 == 0) { for (size_t c = 0; c < amps.size(); c++) if (amps[c] >= 0) m.sample((int) c + 1, amps[c], 230); m.live_tick(); }
@@ -545,6 +673,7 @@ int main() {
   if (!reps.empty()) expect(std::stod(reps[0].payload.substr(reps[0].payload.find("energy_import_wh\":") + 18)) > before, "counters carry on from flash after a restart");
   channel_tests();
   switch_tests();
+  update_tests();
   std::cout << (failures ? "FAILED: " : "All passed") << (failures ? std::to_string(failures) : "") << "\n";
   return failures != 0;
 }

@@ -284,14 +284,14 @@ def network(data, saved, found):
     if ssid and wifi_password and wifi_password_fault(wifi_password):
         fields["wifi_password"] = wifi_password_fault(wifi_password)
     password = password or saved.get("password", "")
-    if not password:
-        fields["password"] = ("Fill in the password this Shelly has." if found["auth"]
-                              else "Choose a password for the Shelly's own page.")
-    elif len(password) < PASSWORD_MIN and not found["auth"]:
+    # A Shelly without a password may stay so: that is the owner's choice, and the log says what it means.
+    if not password and found["auth"]:
+        fields["password"] = "Fill in the password this Shelly has."
+    elif password and len(password) < PASSWORD_MIN and not found["auth"]:
         fields["password"] = f"Use {PASSWORD_MIN} characters or more."
     if fields:
         raise UserError("Something is missing or wrong.", fields)
-    return {"wifi_ssid": ssid, "wifi_password": wifi_password if ssid else None, "password": password}
+    return {"wifi_ssid": ssid, "wifi_password": wifi_password if ssid else None, "password": password or None}
 
 
 # --- secrets.json ----------------------------------------------------------------------------
@@ -399,9 +399,14 @@ class Work:
         yield f"The Shelly is on {ssid}, at {self.address}."
 
     def basics(self, task):
-        if not self.client().info().get("auth_en"):
+        if self.client().info().get("auth_en"):
+            pass  # it keeps the password it has
+        elif self.saved.get("password"):
             self.call("Shelly.SetAuth", {"user": USER, "realm": self.id, "ha1": ha1(self.id, self.saved["password"])})
             yield "The Shelly's page now asks for the password, with the user admin."
+        else:
+            yield ("The Shelly stays without a password: anyone on its network can change it and, once it is connected "
+                   "to FLEX+, read its key. Give it one in step 4 at any time.")
         for component, name in (("Cloud", "Shelly Cloud"), ("BLE", "Bluetooth")):
             try:
                 self.call(f"{component}.SetConfig", {"config": {"enable": False}})

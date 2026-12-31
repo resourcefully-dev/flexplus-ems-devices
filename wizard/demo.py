@@ -96,7 +96,10 @@ class Board:
 
     def start(self, folder):
         """Flashed: read what the firmware would hold, and say hello."""
-        text = (Path(folder) / "flexplus-ct.yaml").read_text(encoding="utf-8")
+        file = Path(folder) / "flexplus-ct.yaml"
+        if not file.is_file():
+            return  # the demo ended meanwhile, and took its folder along
+        text = file.read_text(encoding="utf-8")
         channels = None
         if "report_form: channels" in text:
             # The names as the firmware gets them: out of YAML, then out of the C++ string they are written as.
@@ -104,7 +107,7 @@ class Board:
             channels = list(zip((json.loads(key) for key in re.findall(r"^      key: (.+)$", text, re.MULTILINE)),
                                 (unescape(json.loads(name)) for name in re.findall(r"^      name: (.+)$", text, re.MULTILINE))))
         self.begin(re.search(r'thing_name: "(.+?)"', text).group(1), text.count("packages/ct-clamp.yaml"),
-                   "packages/switch.yaml" in text, channels, ("esp32-ct", "2.0.0"))
+                   "packages/switch.yaml" in text, channels, ("esp32-ct", "2.1.0"))
 
     def begin(self, device_id, clamps, relay, channels=None, model=None):
         """Connected to the broker under this id, with so many phases and with or without a switch.
@@ -324,6 +327,9 @@ class DemoRunner(Runner):
     def read_board(self, _port=None):
         time.sleep(1)
         return dict(BOARD)
+
+    def built_firmware(self, folder, device_id):
+        return f"The demo's firmware for {device_id}".encode()
 
     def serial_ports(self):
         return [BOARD["port"]]

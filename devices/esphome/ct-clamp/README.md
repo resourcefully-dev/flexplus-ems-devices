@@ -27,16 +27,18 @@ You test it in two stages, so a mistake shows up where it is cheap:
 | File | What it does |
 |---|---|
 | [`flexplus-ct.yaml`](flexplus-ct.yaml) | Your board: its device id, and a list of the parts below it uses. The only YAML you edit; the lines to change are marked `EDIT` and `OPTIONAL` |
-| [`flexplus_profile.h`](flexplus_profile.h) | The profile: reports on a fixed clock, in phases or in channels, the live view, the info message, the answers to every command, the relay's rules, what is kept across a restart |
+| [`flexplus_profile.h`](flexplus_profile.h) | The profile: reports on a fixed clock, in phases or in channels, the live view, the info message, the answers to every command, the relay's rules, updates, what is kept across a restart |
+| [`flexplus_update.h`](flexplus_update.h) | The way back to the firmware the board ran before an update |
 | [`packages/board.yaml`](packages/board.yaml) | The ESP32 itself: its names, its log, its Wi-Fi network and its hotspot |
 | [`packages/flexplus-profile.yaml`](packages/flexplus-profile.yaml) | Wires the profile to the clock, the MQTT client and a once-a-second schedule |
 | [`packages/ct-clamp.yaml`](packages/ct-clamp.yaml) | One clamp: the ADC pin, the current, its calibration, and its channel's key and name |
 | [`packages/connect-local.yaml`](packages/connect-local.yaml) | The broker on your computer: plain MQTT, port 1883 |
 | [`packages/connect-flexplus.yaml`](packages/connect-flexplus.yaml) | FLEX+'s broker: MQTT over TLS, port 8883, with the board's certificate |
+| [`packages/remote-update.yaml`](packages/remote-update.yaml) | New firmware over the internet, fetched by the board when FLEX+ sends the `update` command |
 | [`packages/switch.yaml`](packages/switch.yaml) | Optional: a relay that FLEX+ may switch |
 | [`packages/wifi-second.yaml`](packages/wifi-second.yaml) | Optional: a second Wi-Fi network |
 | [`packages/api.yaml`](packages/api.yaml) | Optional: Home Assistant, and the board's log over Wi-Fi |
-| [`packages/ota.yaml`](packages/ota.yaml) | Optional: new firmware over Wi-Fi |
+| [`packages/ota.yaml`](packages/ota.yaml) | Optional: new firmware over Wi-Fi, from a computer on the board's own network |
 | [`secrets.example.yaml`](secrets.example.yaml) | The layout of `secrets.yaml`, which holds the passwords and, later, the key |
 | [`find-device-id.py`](find-device-id.py) | Shows the board plugged in over USB and suggests a unique device id, from its MAC address |
 | [`bundle-to-secrets.py`](bundle-to-secrets.py) | Writes the bundle FLEX+ issues into `secrets.yaml` |
@@ -287,13 +289,13 @@ connected.
     ```
     esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"no_rules","ts":null}
     esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"no_config","ts":1796633862}
-    esp32-ct-a1b2c3/ems/info {"v":1,"ts":1796633862,"model":"esp32-ct","fw":"2.0.0"}
+    esp32-ct-a1b2c3/ems/info {"v":1,"ts":1796633862,"model":"esp32-ct","fw":"2.1.0"}
     ```
 
     With `channels`, the info message also names every channel under its key:
 
     ```
-    esp32-ct-a1b2c3/ems/info {"v":1,"ts":1796633862,"model":"esp32-ct","fw":"2.0.0","name_c1":"Heat pump","name_c2":"Car charger"}
+    esp32-ct-a1b2c3/ems/info {"v":1,"ts":1796633862,"model":"esp32-ct","fw":"2.1.0","name_c1":"Heat pump","name_c2":"Car charger"}
     ```
 
     The state messages are retained and the info message is not: FLEX+'s broker lets a device
@@ -313,7 +315,7 @@ mosquitto_pub -h localhost -q 1 -t '<thing>/ems/cmd' -m '{"type":"config","id":"
 
 ```
 esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"config","ts":1796633910,"id":"test-1"}
-esp32-ct-a1b2c3/ems/info {"v":1,"ts":1796633910,"model":"esp32-ct","fw":"2.0.0"}
+esp32-ct-a1b2c3/ems/info {"v":1,"ts":1796633910,"model":"esp32-ct","fw":"2.1.0"}
 ```
 
 The info message follows every `config` the board carries out, also when the interval is the one
@@ -512,10 +514,10 @@ show up here.
 
     ```
     -> esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"no_config","ts":1796640000}
-    -> esp32-ct-a1b2c3/ems/info {"v":1,"ts":1796640000,"model":"esp32-ct","fw":"2.0.0"}
+    -> esp32-ct-a1b2c3/ems/info {"v":1,"ts":1796640000,"model":"esp32-ct","fw":"2.1.0"}
     <- cmd {"type":"config","id":"...","report_interval_seconds":300}
     -> esp32-ct-a1b2c3/ems/state {"v":1,"reduced":false,"reason":"config","ts":1796640060,"id":"..."}
-    -> esp32-ct-a1b2c3/ems/info {"v":1,"ts":1796640060,"model":"esp32-ct","fw":"2.0.0"}
+    -> esp32-ct-a1b2c3/ems/info {"v":1,"ts":1796640060,"model":"esp32-ct","fw":"2.1.0"}
     ```
 
     If no `config` arrives within a few minutes, choose **Send interval again** on the device's
@@ -603,6 +605,51 @@ clamp a `key` and a `name`, and flash. This is what happens:
 - **The interval and the rules** are kept.
 
 The wizard does the same when you choose "A circuit each" for a board that reported phases.
+
+## Update a board that is installed
+
+A board on your own network takes new firmware as in step 6: `esphome run flexplus-ct.yaml`,
+over USB or, with the `ota` line, over Wi-Fi. A board somewhere else fetches it itself, when it
+gets the profile's [`update` command](../../../spec/common-rules.md#update) with the address of
+the firmware and its MD5. The board has to run firmware 2.1.0 or later for that, so one flashed
+before then needs one more flash by hand.
+
+1. **Build it**, in the board's folder, with its `secrets.yaml` and its calibration:
+
+    ```sh
+    esphome compile flexplus-ct.yaml
+    md5 -q .esphome/build/<thing>/build/firmware.ota.bin     # Linux: md5sum
+    ```
+
+    The setup wizard does both with **Build the update**, in its step 6.
+2. **Put `firmware.ota.bin` at an HTTPS address for this board alone**, one that stops working
+   soon after. The file holds the board's private key and its Wi-Fi password, so it is never at
+   a public address, and every board has a file of its own. The address is at most 512
+   characters and may redirect.
+3. **Send the command** on `<thing>/ems/cmd`:
+
+    ```json
+    {"type":"update","id":"update-1","url":"https://<address>","md5":"<the 32 digits>"}
+    ```
+
+The board answers `update` and fetches the file two seconds later. While it does, for a minute
+or so, it reports and answers nothing. Then one of two things follows:
+
+- **It restarts into the new firmware** and says how it started, as after any start, then
+  `updated` with the id of the command, then its info with the new `fw`. The interval, the
+  rules and the counters are kept.
+- **It says `update_failed`** with that id, and runs the firmware it had: the download failed,
+  the MD5 was another, or the new firmware did not reach FLEX+'s broker within 10 minutes of
+  its start. In the last case the board restarted into the old firmware by itself, so a
+  firmware with a wrong Wi-Fi password or a wrong certificate does not cost you the board.
+
+It refuses with `bad_update` when the address does not start with `https://` or the MD5 is not
+32 hexadecimal digits in lower case, and with `busy` while the relay is on for a reduction.
+
+Two limits. A new firmware that crashes before it runs for a minute is left to the ESP32's own
+bootloader, which starts the old one again only when it supports that: the board's log says
+so at its start, on the line `Bootloader rollback`. And the board keeps two
+firmwares at most, so the one it returns to is always the one right before the update.
 
 ## Calibrate the clamps
 

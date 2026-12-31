@@ -34,6 +34,10 @@ class Messages(unittest.TestCase):
                               ("state", STATE.replace("1796633862", "null"))):
             self.assertEqual(problems(kind, payload), [], payload)
 
+    def test_what_an_update_says_is_right(self):
+        for reason in ("update", "bad_update", "busy", "updated", "update_failed"):
+            self.assertEqual(problems("state", STATE.replace("no_rules", reason)), [], reason)
+
     def test_wrong(self):
         for kind, payload, changes in (
             ("telemetry", TELEMETRY, {"qos": 0}), ("telemetry", TELEMETRY, {"retain": True}), ("state", STATE, {"retain": False}),

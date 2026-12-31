@@ -3,7 +3,7 @@
 > Part of [the FLEX+ MQTT profile, version 1](README.md).
 
 Every device checks Connection, Every message, Telemetry, Live view, Info message and Error
-reports. A meter also checks Commands, Fallback and, without a switch, A device without a
+reports, and one that takes firmware updates checks Updates. A meter also checks Commands, Fallback and, without a switch, A device without a
 switch. A meter that measures several circuits checks Channels as well. A storage device checks
 Storage device instead of Commands, Fallback and A device without a switch.
 
@@ -74,6 +74,17 @@ Commands
 Error reports
 
 - [ ] May: sends `device_error` only on its own, never with an `id`, with `reduced`, or a storage device's `setpoint_w`, as held, `where` and `error` each absent or a string of at most 80 characters, and at most one in any 60 seconds.
+
+Updates
+
+- [ ] May: takes `update`. A device that does not answers it `bad_command`, as any unknown `type`.
+- [ ] Refuses an `update` with `bad_update` when it has no `id`, when `url` is not a string of at most 512 characters starting with `https://` or `md5` is not 32 lower-case hexadecimal digits, then with `busy` while reduced, while following a setpoint or while an earlier update is being fetched.
+- [ ] Answers a valid `update` with `update` at once, before it fetches the firmware.
+- [ ] Installs only a firmware whose MD5 is the command's.
+- [ ] From the new firmware: its start states, then `updated` with the `update` command's `id`, then its info if it sends one.
+- [ ] Says `update_failed` with the `update` command's `id` when the update did not end in new firmware, after its start states when it restarted on the way.
+- [ ] Keeps the old firmware until the new one has connected to the broker, and returns to it when the new one has not within 10 minutes of its start.
+- [ ] Keeps the interval, the rules, the counters and the day's count across an update.
 
 Fallback
 

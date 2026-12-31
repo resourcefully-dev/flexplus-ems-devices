@@ -307,6 +307,14 @@ class OldFolder(unittest.TestCase):
         self.assertFalse(esp32_ct.update_files(self.folder))
         self.assertIn("0.302 -> 9.98", self.clamp.read_text())
 
+    def test_what_updates_over_the_internet_need_is_added(self):
+        (self.folder / "packages" / "remote-update.yaml").unlink()
+        (self.folder / "flexplus_update.h").unlink()
+        self.assertTrue(esp32_ct.update_files(self.folder))
+        for name in ("packages/remote-update.yaml", "flexplus_update.h"):
+            self.assertEqual((self.folder / name).read_bytes(), (esp32_ct.SOURCE / name).read_bytes())
+        self.assertIn("packages/remote-update.yaml", esp32_ct.render_yaml(state()))
+
     def test_a_package_it_cannot_change_stops_it(self):
         profile = self.folder / "packages" / "flexplus-profile.yaml"
         profile.write_text(profile.read_text().replace("flexplus::meter.begin(", "flexplus::meter.begin_mine("))

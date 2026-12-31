@@ -24,10 +24,15 @@
 //   flexplus::meter.save();                            on shutdown
 //   flexplus::meter.set_switch(<function>);            on boot, with a relay: how to turn it on/off
 //   flexplus::meter.switch_changed(<on>);              whenever the relay turned on or off
+//   flexplus::meter.set_updater(<build>, <fetch>, <go back>);  on boot, to take the update command
 //
 // The relay on is "reduced". It is off at every start, and off again whenever anything but a
 // reduce turns it on. A clock that goes back more than a few seconds while reduced counts as lost,
 // and the longest reduction is also measured on millis(), so no time server can stretch one.
+//
+// With an updater it takes the update command: it fetches new firmware from the address FLEX+
+// sends and restarts into it. The firmware it had stays on the board, and comes back when the new
+// one has not reached the broker within UPDATE_CONNECT_MS of its start.
 //
 // A CT clamp measures the size of the current and not its direction, so the board counts every
 // watt as import and its export counter stays 0. Power is the current times a nominal voltage.
@@ -56,7 +61,7 @@ static const char *const TAG = "flexplus";
 
 // What the info message says the board is, and which firmware it runs.
 static const char *const MODEL = "esp32-ct";
-static const char *const FIRMWARE_VERSION = "2.0.0";
+static const char *const FIRMWARE_VERSION = "2.1.0";
 
 static const int PHASES = 3;
 // The clamps a board can have: the ESP32's ADC1 has eight inputs. In the phases form only the
@@ -77,6 +82,11 @@ static const int64_t DAY_SAVE_SECONDS = 60;
 // A clock this far back, or less, was corrected: every time sync steps it a little. Further back
 // is another clock, and what was measured on the old one does not hold.
 static const int64_t CLOCK_TOLERANCE_SECONDS = 5;
+static const size_t UPDATE_URL_MAX = 512;
+// The answer to an update goes out before the download starts: the board does nothing else then.
+static const uint32_t UPDATE_START_MS = 2000;
+// A new firmware that has not reached the broker this long after its start gives way to the old one.
+static const uint32_t UPDATE_CONNECT_MS = 600000;
 
 // The five relay rules in the order the profile checks them, with the ceilings the board holds
 // itself: only new firmware changes them, so FLEX+ cannot cut a circuit without limit.
@@ -110,6 +120,14 @@ struct StoredDay {
   int64_t end;
 };
 
+// The update the board is in the middle of: the command's id, and the build that took it. It is
+// held across the restart, so the firmware that starts knows whether it is the new one.
+struct StoredUpdate {
+  uint32_t build;
+  uint8_t pending;
+  char id[ID_MAX_LEN + 1];
+};
+
 class Meter {
  public:
   // form: "channels", or anything else for phases. settings: a name for where the stored interval
@@ -137,6 +155,14 @@ class Meter {
         esphome::global_preferences->make_preference<uint32_t>(esphome::fnv1_hash("flexplus_settings"), true);
     this->pref_carried_ =
         esphome::global_preferences->make_preference<uint8_t>(esphome::fnv1_hash("flexplus_carried"), true);
+    this->pref_update_ =
+        esphome::global_preferences->make_preference<StoredUpdate>(esphome::fnv1_hash("flexplus_update"), true);
+    StoredUpdate update{};
+    if (this->pref_update_.load(&update) && update.pending == 1) {
+      update.id[ID_MAX_LEN] = 0;
+      this->update_ = update;
+    }
+    this->begun_ms_ = esphome::millis();
 
     // A board that never stored a name keeps what it holds: it may be in use at FLEX+.
     uint32_t tag = esphome::fnv1_hash(settings), held = 0;
@@ -223,6 +249,18 @@ class Meter {
     this->set_relay_(false);
   }
 
+  // What it takes to update: a number that differs between two builds of the firmware, a function
+  // that fetches a firmware and restarts into it, returning only when that failed, and one that
+  // restarts into the firmware the board had before, returning false when it cannot. Without it the
+  // board answers an update as a command it does not know. The order of this and begin() does not
+  // matter.
+  void set_updater(uint32_t build, std::function<void(const std::string &, const std::string &)> fetch,
+                   std::function<bool()> go_back) {
+    this->build_ = build;
+    this->fetch_ = std::move(fetch);
+    this->go_back_ = std::move(go_back);
+  }
+
   // The relay turned on or off, by this class or by anything else: Home Assistant, an automation.
   void switch_changed(bool on) {
     if (!this->set_relay_ || on == this->reduced_)
@@ -305,6 +343,8 @@ class Meter {
       this->handle_rules(cmd, id);
     } else if (type == "watch") {
       this->handle_watch(cmd, id);
+    } else if (type == "update" && this->fetch_) {
+      this->handle_update(cmd, id);
     } else if ((type == "reduce" || type == "release") && !this->has_rules()) {
       this->publish_state("no_rules", id);
     } else if (type == "reduce") {
@@ -321,6 +361,7 @@ class Meter {
   // reaches a multiple of the reporting interval.
   void tick() {
     this->greet();
+    this->run_update();
     this->check_switch();
     this->settle_clock();
     if (!this->synced() || this->interval_ == 0)
@@ -726,6 +767,83 @@ class Meter {
     // No state message for a valid watch: the live messages are the answer.
   }
 
+  // 32 hexadecimal digits in lower case.
+  static bool md5_ok(const std::string &md5) {
+    if (md5.size() != 32)
+      return false;
+    for (char c : md5) {
+      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+        return false;
+    }
+    return true;
+  }
+
+  void handle_update(JsonObject cmd, const std::string &id) {
+    std::string url = cmd["url"].is<const char *>() ? cmd["url"].as<std::string>() : "";
+    std::string md5 = cmd["md5"].is<const char *>() ? cmd["md5"].as<std::string>() : "";
+    // Without an id nothing could say later which update ended.
+    if (id.empty() || url.size() > UPDATE_URL_MAX || url.size() <= 8 || url.compare(0, 8, "https://") != 0 ||
+        !md5_ok(md5)) {
+      this->publish_state("bad_update", id);
+      return;
+    }
+    if (this->reduced_ || this->update_due_) {
+      this->publish_state("busy", id);
+      return;
+    }
+    // Stored before the answer: a board that stops while it fetches says update_failed when it starts.
+    StoredUpdate update{this->build_, 1, {}};
+    std::strncpy(update.id, id.c_str(), ID_MAX_LEN);
+    this->update_ = update;
+    this->pref_update_.save(&update);
+    esphome::global_preferences->sync();
+    this->update_url_ = url;
+    this->update_md5_ = md5;
+    this->update_due_ = true;
+    this->update_at_ms_ = esphome::millis();
+    this->publish_state("update", id);
+  }
+
+  void forget_update() {
+    this->update_ = StoredUpdate{};
+    this->pref_update_.save(&this->update_);
+    esphome::global_preferences->sync();
+  }
+
+  // Every second. Fetches the firmware of an accepted update, a moment after its answer. And on a
+  // new firmware that has not reached the broker in time, goes back to the one before it, which
+  // then says update_failed.
+  void run_update() {
+    if (this->update_due_ && esphome::millis() - this->update_at_ms_ >= UPDATE_START_MS) {
+      this->save();
+      ESP_LOGI(TAG, "Update: fetching the firmware");
+      this->fetch_(this->update_url_, this->update_md5_);  // restarts the board, or returns: it failed
+      this->update_due_ = false;
+      std::string id(this->update_.id);
+      this->forget_update();
+      this->publish_state("update_failed", id);
+      return;
+    }
+    bool is_new = this->update_.pending == 1 && this->build_ != 0 && this->update_.build != this->build_;
+    if (is_new && !this->went_back_ && esphome::millis() - this->begun_ms_ >= UPDATE_CONNECT_MS) {
+      this->went_back_ = true;  // once: when it cannot go back, the board stays on this firmware and keeps trying
+      ESP_LOGE(TAG, "Update: no connection to the broker with this firmware, going back to the one before");
+      this->save();
+      if (!this->go_back_ || !this->go_back_())
+        ESP_LOGE(TAG, "Update: the firmware before this one cannot be started");
+    }
+  }
+
+  // After the start states of a board that restarted in the middle of an update: updated from
+  // another build than the one that took the command, update_failed from the same one.
+  bool settle_update() {
+    bool is_new = this->update_.build != this->build_;
+    bool sent = this->publish_state(is_new ? "updated" : "update_failed", std::string(this->update_.id));
+    if (sent)
+      this->forget_update();
+    return sent;
+  }
+
   // The channels form: each channel's own counters and average, and no total. A channel whose clamp
   // gives no reading is left out, and with none to report no report is taken.
   void report_channels(int64_t ts) {
@@ -842,6 +960,9 @@ class Meter {
       ESP_LOGI(TAG, "Reconnected, republishing the last state");
       sent = this->publish(this->topic_state_, this->last_state_, 1, true);
     }
+    // Not while this same start still fetches: that update has not ended.
+    if (sent && this->update_.pending == 1 && !this->update_due_)
+      sent = this->settle_update();
     // The info follows the start states, and the state a reconnect republishes.
     sent = this->publish_info() && sent;
     this->greeting_due_ = !sent;
@@ -911,6 +1032,7 @@ class Meter {
   esphome::ESPPreferenceObject pref_day_;
   esphome::ESPPreferenceObject pref_settings_;
   esphome::ESPPreferenceObject pref_carried_;
+  esphome::ESPPreferenceObject pref_update_;
 
   bool channels_{false};  // the form: channels, or phases
   bool begun_{false};
@@ -944,6 +1066,17 @@ class Meter {
   int64_t used_{0};        // reduced seconds in used_day_, up to accrued_at_
   int64_t accrued_at_{0};  // while reduced, the last synced check
   int64_t day_saved_at_{0};
+
+  // Updates.
+  uint32_t build_{0};  // 0: no updater
+  std::function<void(const std::string &, const std::string &)> fetch_;  // empty: the board takes no updates
+  std::function<bool()> go_back_;
+  StoredUpdate update_{};  // pending: an update that has not ended in updated or update_failed
+  bool update_due_{false};  // accepted in this start, and not yet failed
+  uint32_t update_at_ms_{0};
+  std::string update_url_, update_md5_;
+  uint32_t begun_ms_{0};
+  bool went_back_{false};
 };
 
 inline Meter meter;

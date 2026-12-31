@@ -108,11 +108,29 @@ Then, in step 6 of the wizard:
 
 Nothing else changes: the device, its readings and its links in FLEX+ stay as they are.
 
+To put new firmware on a board, after a calibration or with a newer copy of this repository,
+flash it again: in step 5 while it is on your test broker, in step 6 once it is connected to
+FLEX+. A board flashed with **Updates over Wi-Fi** on needs no cable for that: at **Port of the
+board**, choose **Over Wi-Fi**. The board has to be on, and on the same network as your computer.
+Over Wi-Fi step 6 ends with the flashing, without following the board's log, so see in FLEX+
+that the board comes back online. The log itself comes over Wi-Fi only with the Home Assistant
+option on.
+
+A board that is installed somewhere else fetches its firmware itself. In step 6, **Build the
+update** builds the firmware from the device's folder as it is now and flashes nothing. It
+keeps the file in the folder's `update/`, and shows its MD5 and the profile's
+[`update` command](../spec/common-rules.md#update) to send the board. The file holds the board's
+private key and its Wi-Fi password, so it goes to an HTTPS address for that board alone; see
+[Update a board that is installed](../devices/esphome/ct-clamp/README.md#update-a-board-that-is-installed).
+The board has to run firmware 2.1.0 or later, so one flashed before then needs one more flash
+over USB or Wi-Fi.
+
 The readings depend on your clamps. To
 [calibrate them](../devices/esphome/ct-clamp/README.md#calibrate-the-clamps), edit
 `packages/ct-clamp.yaml` in the device's folder and flash again. The wizard never changes your
-calibration. It does write `flexplus-ct.yaml` again, and brings `flexplus_profile.h` up to date
-with your copy of this repository, so leave those two to the wizard.
+calibration. It does write `flexplus-ct.yaml` again, and brings `flexplus_profile.h` and
+`flexplus_update.h` up to date with your copy of this repository, so leave those three to the
+wizard.
 
 A folder made before boards could report channels is brought up to date the first time you
 check or flash it: the wizard adds what the new `flexplus_profile.h` needs to
@@ -142,7 +160,8 @@ Shelly measures.
    Shelly whose relay carries the load it measures, a 1PM or a 2PM, is on in normal operation,
    and FLEX+ switches it off to reduce.
 4. **Network and password.** The Wi-Fi the Shelly has to join, and a password for the Shelly's own
-   page. The wizard gives the Shelly both, switches Shelly Cloud, Bluetooth and the hotspot off,
+   page. The password is optional: without one, anyone on the Shelly's network can change it and
+   read its key. The wizard gives the Shelly what you filled in, switches Shelly Cloud, Bluetooth and the hotspot off,
    finds the Shelly on the network, and updates a firmware older than 1.4.2. With the hotspot gone
    your computer returns to its own network by itself.
 5. **Check.** Starts a broker on your computer, names the channels, installs the scripts, points
@@ -202,6 +221,7 @@ you can go on by hand in it with the commands of the manual.
 | The Shelly did not get onto the network | Check the name and the password. A Shelly uses 2.4 GHz networks only. Its hotspot is still on, so save step 4 again |
 | The Shelly does not answer any more | Its network gave it another address. Fill that in at "Address of the Shelly"; your router lists it under a name that starts with `shelly` |
 | The board is not found | Try another USB cable, since some only charge. Install the driver for the board's USB chip, CP210x or CH340. Close any other program that uses the port |
+| Flashing over Wi-Fi fails | The board has to be on, and on the same network as this computer. The password for updates has to be the one the board was last flashed with. Otherwise plug the board in and choose its USB port |
 | "This page has no access to the wizard" | The wizard was started again. Use the address it printed last |
 | Port 1883 is taken | Another broker runs on this computer. The message names it. If Homebrew started it: `brew services stop mosquitto` |
 | The board is flashed and no message arrives | Choose "Show the board's log". The board and the computer have to be on the same network, and the computer's firewall has to let `mosquitto` in. Check the address of step 5 |

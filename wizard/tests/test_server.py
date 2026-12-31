@@ -1,7 +1,9 @@
 """The server and the whole way through the wizard, against the made-up board of --demo."""
 
+import hashlib
 import http.client
 import json
+import os
 import shutil
 import tempfile
 import threading
@@ -278,6 +280,95 @@ class Walk(Served):
         status, answer = self.page.post(f"{device}/command", {"name": "rules"})
         self.assertEqual(status, 409)
         self.assertIn("no relay", answer["error"])
+
+    def over_wifi(self, device, **options):
+        """The network step with updates over Wi-Fi on, and the board's log over USB only."""
+        status, answer = self.page.post(f"{device}/network", {
+            "wifi_ssid": "home", "wifi_password": PASSWORD, "hotspot_same": True, "ota": True, "ota_same": True, **options})
+        self.assertEqual(status, 200, answer)
+        return answer
+
+    def test_a_board_that_takes_updates_is_flashed_over_wifi(self):
+        device = self.create()
+        self.configure(device, relay=False)
+        answer = self.over_wifi(device)
+        name = answer["id"] + ".local"
+        self.assertIsNone(answer["wifi_port"], "the firmware on the board decides, and it has none yet")
+        self.assertEqual(self.page.post(f"{device}/port", {"port": name})[0], 400)
+        self.assertEqual(self.job(self.page.post(f"{device}/flash")[1]["job"])["state"], "ok")
+        self.assertEqual(self.page.get(device)[1]["wifi_port"], name)
+
+        status, answer = self.page.post(f"{device}/port", {"port": name})
+        self.assertEqual((status, answer["port"]), (200, name))
+        self.assertEqual(self.job(self.page.post(f"{device}/flash")[1]["job"])["state"], "ok")
+        status, answer = self.page.post(f"{device}/log")
+        self.assertEqual(status, 409, "without the Home Assistant option the log needs the cable")
+        self.assertIn("USB", answer["error"])
+
+        self.page.post(f"{device}/key")
+        self.assertEqual(self.page.post(f"{device}/bundle", self.page.post(f"{device}/demo-bundle", {"kind": "good"})[1])[0], 200)
+        job = self.job(self.page.post(f"{device}/connect")[1]["job"])
+        self.assertEqual((job["state"], job["step"]), ("ok", "Flash the board"), "there is no log to follow, so it ends with the flashing")
+        self.assertTrue(self.page.get(device)[1]["done"]["connected"])
+
+        # Without the option the board still takes this one flash over Wi-Fi, and none after it.
+        answer = self.over_wifi(device, ota=False)
+        self.assertEqual((answer["wifi_port"], "flash" in answer["done"]), (name, False))
+        self.assertEqual(self.job(self.page.post(f"{device}/flash")[1]["job"])["state"], "ok")
+        self.assertIsNone(self.page.get(device)[1]["wifi_port"])
+        self.assertEqual(self.page.post(f"{device}/flash")[0], 400)
+
+    def test_the_log_comes_over_wifi_with_the_home_assistant_option(self):
+        device = self.create()
+        self.configure(device, relay=False)
+        answer = self.over_wifi(device, api=True, api_key=API_KEY)
+        self.job(self.page.post(f"{device}/flash")[1]["job"])
+        self.assertEqual(self.page.post(f"{device}/port", {"port": answer["id"] + ".local"})[0], 200)
+        status, answer = self.page.post(f"{device}/log")
+        self.assertEqual(status, 200, answer)
+        self.page.post(f"jobs/{answer['job']}/stop")
+        self.job(answer["job"])
+
+    def test_a_folder_from_before_wifi_flashing_keeps_what_its_board_takes(self):
+        device = self.create()
+        self.configure(device, relay=False)
+        answer = self.over_wifi(device)
+        self.job(self.page.post(f"{device}/flash")[1]["job"])
+        file = self.app.workspace.folder(answer["id"]) / "wizard.json"
+        saved = json.loads(file.read_text())
+        del saved["ota_on_board"]
+        file.write_text(json.dumps(saved))
+        self.assertEqual(self.page.get(device)[1]["wifi_port"], answer["id"] + ".local")
+        answer = self.over_wifi(device, ota=False)
+        self.assertNotIn("flash", answer["done"])
+        self.assertEqual(answer["wifi_port"], answer["id"] + ".local", "the board runs what was flashed, not what the folder now holds")
+
+    def test_an_update_is_built_for_a_connected_board(self):
+        device = self.create()
+        self.configure(device, relay=False)
+        self.page.post(f"{device}/key")
+        self.assertEqual(self.page.post(f"{device}/update-build")[0], 409, "no bundle yet")
+        self.assertEqual(self.page.post(f"{device}/bundle", self.page.post(f"{device}/demo-bundle", {"kind": "good"})[1])[0], 200)
+        status, answer = self.page.post(f"{device}/update-build")
+        self.assertEqual(status, 409, "the board is not at FLEX+ yet")
+        self.assertIn("Connect", answer["error"])
+        self.assertEqual(self.job(self.page.post(f"{device}/connect")[1]["job"])["state"], "ok")
+        before = self.page.get(device)[1]
+        folder = self.app.workspace.folder(before["id"])
+        (folder / "flexplus_profile.h").write_bytes(b"// an older one")
+
+        job = self.job(self.page.post(f"{device}/update-build")[1]["job"])
+        self.assertEqual((job["state"], job["step"]), ("ok", "Keep the firmware"))
+        self.assertNotIn("upload", "\n".join(job["lines"]), "nothing is flashed")
+        answer = self.page.get(device)[1]
+        firmware = (folder / "update" / "firmware.ota.bin").read_bytes()
+        self.assertEqual(answer["update"]["file"], str(folder / "update" / "firmware.ota.bin"))
+        self.assertEqual((answer["update"]["md5"], answer["update"]["size"]), (hashlib.md5(firmware).hexdigest(), len(firmware)))
+        self.assertEqual(os.stat(folder / "update" / "firmware.ota.bin").st_mode & 0o777, 0o600, "it holds the private key")
+        self.assertNotEqual((folder / "flexplus_profile.h").read_bytes(), b"// an older one", "it is built from the current firmware")
+        self.assertIn("packages/connect-flexplus.yaml", (folder / "flexplus-ct.yaml").read_text())
+        self.assertEqual(answer["done"], before["done"], "the board still runs what it was flashed with")
+        self.assertIn(answer["update"]["md5"], "\n".join(job["lines"]))
 
     def test_an_older_profile_is_brought_up_to_date(self):
         device = self.create()
