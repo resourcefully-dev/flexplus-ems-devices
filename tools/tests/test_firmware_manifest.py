@@ -17,6 +17,14 @@ FIRMWARES = [{
 }]
 
 
+SCRIPTS = [
+    {"name": "flexplus-meter", "source": "meter.js", "fw": firmware_manifest.SCRIPT_VERSION,
+     "unless_without": "SCRIPT_VERSION", "files": ["meter.js"]},
+    {"name": "flexplus-watchdog", "source": "watchdog.js", "fw": firmware_manifest.SCRIPT_VERSION,
+     "unless_without": "SCRIPT_VERSION", "files": ["watchdog.js"]},
+]
+
+
 class Repository:
     def __init__(self, folder):
         self.folder = Path(folder)
@@ -53,10 +61,10 @@ class FirmwareManifestTest(unittest.TestCase):
         self.folder = self.repository.folder
 
     def build(self, scripts=None):
-        return firmware_manifest.build(self.folder, FIRMWARES, scripts or {})
+        return firmware_manifest.build(self.folder, FIRMWARES, scripts or [])
 
     def check(self, **options):
-        return firmware_manifest.check(self.folder, FIRMWARES, main="main", **{"scripts": {}, **options})
+        return firmware_manifest.check(self.folder, FIRMWARES, main="main", **{"scripts": [], **options})
 
     def refused(self, words, **options):
         with self.assertRaises(firmware_manifest.Problem) as raised:
@@ -131,29 +139,45 @@ class FirmwareManifestTest(unittest.TestCase):
         self.refused("not on main", tag="acme-ct-v1.1.0")
         self.refused("not a release", tag="other-v1.1.0")
 
-    def test_a_script_is_listed_from_its_version_line_without_a_tag(self):
-        scripts = {"flexplus-meter": "meter.js", "flexplus-watchdog": "watchdog.js"}
+    def test_a_script_is_released_by_its_tag_too(self):
         self.repository.source("1.0.0")
         self.repository.write("meter.js", '// the meter\nlet SCRIPT_VERSION = "1.4.0";\nlet KEY = "x";\n')
         self.repository.write("watchdog.js", "// no version line yet\n")
-        self.assertEqual(self.build(scripts)["scripts"], {"flexplus-meter": {"version": "1.4.0"}})
-        self.check(scripts=scripts)
+        self.repository.commit()
+        self.assertEqual(self.build(SCRIPTS)["scripts"], {})
+        self.check(scripts=SCRIPTS)
+        self.repository.commit("flexplus-meter-v1.4.0")
+        self.assertEqual(self.build(SCRIPTS), {"v": 1, "models": {}, "scripts": {"flexplus-meter": {"version": "1.4.0", "released": "2026-12-09"}}})
+        self.check(scripts=SCRIPTS, tag="flexplus-meter-v1.4.0")
+        self.repository.write("meter.js", 'let SCRIPT_VERSION = "1.4.0";\nlet KEY = "y";\n')
+        self.refused("Raise the version", scripts=SCRIPTS)
+        self.repository.write("meter.js", 'let SCRIPT_VERSION = "1.5.0";\nlet KEY = "y";\n')
+        self.check(scripts=SCRIPTS)
+        self.assertEqual(self.build(SCRIPTS)["scripts"]["flexplus-meter"]["version"], "1.4.0")
+
+    def test_a_script_tag_that_differs_from_the_script_is_refused(self):
+        self.repository.source("1.0.0")
+        self.repository.write("meter.js", "// no version line yet\n")
+        self.repository.write("watchdog.js", "// no version line yet\n")
+        self.repository.commit("flexplus-meter-v1.0.0")
+        self.repository.write("meter.js", 'let SCRIPT_VERSION = "1.0.0";\n')
+        self.refused("has no version", scripts=SCRIPTS)
 
     def test_a_script_version_in_another_form_is_refused(self):
-        scripts = {"flexplus-meter": "meter.js"}
         self.repository.source("1.0.0")
+        self.repository.write("watchdog.js", "// no version line yet\n")
         for line in ('let SCRIPT_VERSION = "1.4";', 'const SCRIPT_VERSION = "1.4.0";', "let SCRIPT_VERSION = '1.4.0';",
                      'let SCRIPT_VERSION = "1.4.0";\nlet SCRIPT_VERSION = "1.4.1";'):
             self.repository.write("meter.js", line + "\n")
             with self.assertRaises(firmware_manifest.Problem, msg=line):
-                self.check(scripts=scripts)
+                self.check(scripts=SCRIPTS)
 
     def test_this_repository(self):
         """The firmwares listed in the tool are there, and each has a model and a version."""
         root = Path(__file__).resolve().parent.parent.parent
         found = firmware_manifest.current(root, firmware_manifest.FIRMWARES)
         self.assertEqual([model for _, model, _ in found], ["esp32-ct"])
-        firmware_manifest.script_versions(root, firmware_manifest.SCRIPTS)
+        firmware_manifest.current(root, firmware_manifest.SCRIPTS)
 
 
 if __name__ == "__main__":
