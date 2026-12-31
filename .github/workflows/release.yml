@@ -1,0 +1,29 @@
+# A firmware release: a tag <model>-v<MAJOR.MINOR.PATCH> on a commit of main, as "Firmware
+# releases" in the README describes. This checks that the tag is the version compiled into
+# the firmware at that commit, then publishes the documentation site again, whose firmware.json
+# is made from the release tags. The site is published from main only, so this starts that
+# workflow there and does not publish by itself.
+name: Firmware release
+
+on:
+  push:
+    tags: ["*-v[0-9]*"]
+
+permissions:
+  contents: read
+  actions: write # to start the documentation site's workflow
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # every release tag, and main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: tools/firmware_manifest.py check --tag "$GITHUB_REF_NAME"
+      - run: gh workflow run site.yml --ref main
+        env:
+          GH_TOKEN: ${{ github.token }}

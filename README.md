@@ -55,7 +55,69 @@ own hotspot, to FLEX+. [The Shelly's manual](devices/shelly/pro-3em/README.md) w
 | `devices/` | One folder per brand and model, with the manual and the scripts that go on the device: [Shelly Pro 3EM and other Shellys](devices/shelly/pro-3em/README.md), [ESP32 CT clamp sensor](devices/esphome/ct-clamp/README.md) |
 | [`spec/`](spec/README.md) | The FLEX+ MQTT profile, version 1, in chapters: [common rules](spec/common-rules.md), [meters and switches](spec/meters-and-switches.md), [storage devices](spec/storage-devices.md) and a [conformance checklist](spec/conformance-checklist.md) |
 | [`wizard/`](wizard/README.md) | The setup wizard for the ESP32 and for a Shelly, a page in your browser |
-| `tools/` | Scripts for the maintainers of this repository: [`check-shelly-scripts.sh`](tools/check-shelly-scripts.sh) keeps the Shelly scripts equal to their source, [`build-site.sh`](tools/build-site.sh) builds the documentation site |
+| `tools/` | Scripts for the maintainers of this repository: [`check-shelly-scripts.sh`](tools/check-shelly-scripts.sh) keeps the Shelly scripts equal to their source, [`build-site.sh`](tools/build-site.sh) builds the documentation site, [`firmware_manifest.py`](tools/firmware_manifest.py) makes the [firmware version manifest](#firmware-releases) |
+
+## Firmware releases
+
+The firmware in this repository that takes the profile's
+[`update` command](spec/common-rules.md#update) is released under a version, and the latest
+release of each is published in one small file, the firmware version manifest:
+
+    https://resourcefully-dev.github.io/flexplus-ems-devices/firmware.json
+
+```json
+{"v":1,"models":{"esp32-ct":{"fw":"2.1.0","released":"2026-12-31"}}}
+```
+
+| Key | Meaning |
+|---|---|
+| `v` | The version of this format, `1`. A change that breaks a reader raises it; a new key does not |
+| `models` | One entry per model with a release. The key is the `model` of the firmware's [info message](spec/common-rules.md#the-info-message), byte for byte |
+| `fw` | The latest released version of that model: the `fw` of its info message, byte for byte |
+| `released` | The day that release was tagged, in UTC, as `YYYY-MM-DD` |
+
+FLEX+ reads it to tell an owner that a device runs an older firmware than the latest release.
+The file is public, needs no credentials, and its address does not change. It holds model
+names, versions and dates only: no firmware and no address of one, because a device's firmware
+has its private key and its Wi-Fi password compiled in and is built per device, by its owner.
+
+| Model | Device | Where its version is |
+|---|---|---|
+| `esp32-ct` | [ESP32 CT clamp sensor](devices/esphome/ct-clamp/README.md) | `FIRMWARE_VERSION` in [`flexplus_profile.h`](devices/esphome/ct-clamp/flexplus_profile.h) |
+
+A model that takes no updates has no entry: no Shelly has one.
+
+The rules, which the tests of every pull request check with
+`tools/firmware_manifest.py check`:
+
+- **A version is `MAJOR.MINOR.PATCH`**, three numbers in digits without leading zeros and
+  without a suffix, so two versions are ordered by comparing the numbers from the left: `2.10.0`
+  is later than `2.9.0`.
+- **The version is written once**, in the firmware's source, where the firmware takes its `fw`
+  from. The manifest is not a file in this repository: it is made from the release tags when
+  the site is built, and each tag is checked against the source at its own commit.
+- **A release is the git tag `<model>-v<version>`** on a commit of main, `esp32-ct-v2.1.0` for
+  one. The manifest holds, per model, the highest version with a tag. A commit to main does not
+  change it, so it never names a version before that version can be built.
+- **Two different firmwares never share a version.** Once a version is released, a change to
+  the firmware's files without a higher version fails the tests. A device that says the
+  manifest's `fw` therefore runs the released firmware, and one that says a lower one runs an
+  older firmware.
+
+To release a firmware:
+
+1. Raise its version in a pull request, with the change or after it, and merge it.
+2. Tag the merge on main and push the tag:
+
+    ```sh
+    git tag -a esp32-ct-v2.1.0 -m "ESP32 CT clamp firmware 2.1.0" origin/main
+    git push origin esp32-ct-v2.1.0
+    ```
+
+The tag starts the [Firmware release](https://github.com/resourcefully-dev/flexplus-ems-devices/blob/main/.github/workflows/release.yml) workflow. It fails when the
+tag is not the version in the source at that commit or the commit is not on main, and the
+manifest then stays as it was; delete the tag and tag again. When it passes, the site is
+published again and the manifest names the new version a minute or two later.
 
 ## The documentation site
 

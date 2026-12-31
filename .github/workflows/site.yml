@@ -1,6 +1,8 @@
 # Builds the documentation site from the repository's Markdown files. Every pull request gets
 # the build, which fails on a broken link or anchor. A push to main also publishes it to GitHub
 # Pages. In the repository settings, Pages has to use "GitHub Actions" as its source.
+# The site carries the firmware version manifest, firmware.json, made from the release tags. A
+# new release tag runs this workflow on main, from release.yml.
 name: Documentation site
 
 on:
@@ -21,6 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the release tags, for the firmware version manifest
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

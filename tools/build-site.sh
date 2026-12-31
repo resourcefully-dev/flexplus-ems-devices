@@ -6,6 +6,9 @@
 #   pip install -r tools/site-requirements.txt
 #   tools/build-site.sh            build once, failing on any broken link
 #   tools/build-site.sh serve      build and serve on http://127.0.0.1:8000
+#
+# The build also writes the firmware version manifest, .site/firmware.json, from the release
+# tags: see "Firmware releases" in the README. `serve` leaves it out.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -23,3 +26,4 @@ if [ "${1:-}" = "serve" ]; then
 	exec mkdocs serve
 fi
 mkdocs build --strict
+tools/firmware_manifest.py build .site/firmware.json
