@@ -1,6 +1,7 @@
 // FLEX+ meter on the FLEX+ MQTT profile v1 (spec/ in flexplus-ems-devices; the manual beside this
 // file there covers the Shelly). No hoisting; nested anonymous callbacks crash the device.
 
+let SCRIPT_VERSION = "1.0.0";
 let RULES_KEY = "flexplus_rules";
 let CONFIG_KEY = "flexplus_config";
 // {day: its 00:00 UTC, seconds: reduced in it, end: the last reduction's end}, unix s.
